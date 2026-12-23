@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from .backends import AntigravityBackend, MockBackend, OpenAICompatibleBackend
 from .config import (
     BotCredentials,
@@ -39,6 +41,7 @@ class BridgeService:
         self.settings = settings
         self.project_root = project_root or Path.cwd()
         self.credentials_path = (self.project_root / settings.credentials_file).resolve()
+        self.media_dir = (self.project_root / settings.media_dir).resolve()
 
         self.credentials: BotCredentials | None = load_credentials(self.credentials_path)
         self.ilink = ILinkClient(
@@ -58,6 +61,7 @@ class BridgeService:
                 cli_path=settings.agy_cli_path,
                 workdir=settings.agy_workdir,
                 timeout_seconds=settings.agy_timeout_seconds,
+                auto_archive_turns=settings.agy_auto_archive_turns,
             ),
             "openai": self.openai_backend,
             "mock": MockBackend(),
@@ -205,6 +209,20 @@ class BridgeService:
                     save_credentials(self.credentials_path, self.credentials)
 
                 for msg in batch.messages:
+                    # Download & decrypt any image / voice / sticker / file attachments
+                    downloaded_attachments = []
+                    for att in msg.attachments:
+                        if att.encrypt_query_param or att.cdn_url:
+                            try:
+                                att = await self.ilink.download_media_attachment(
+                                    att,
+                                    dest_dir=self.media_dir,
+                                    prefix=att.kind,
+                                )
+                            except Exception as exc:
+                                logger.warning("Media download failed (%s): %s", att.kind, exc)
+                        downloaded_attachments.append(att)
+
                     self._record_event("in", msg.from_user_id, msg.text)
 
                     async def _reply(
@@ -224,13 +242,31 @@ class BridgeService:
                         user_id=msg.from_user_id,
                         text=msg.text,
                         reply=_reply,
+                        attachments=downloaded_attachments,
                     )
             except asyncio.CancelledError:
                 raise
+            except httpx.ReadTimeout:
+                # Normal for 35-40s long-polling when no new message arrived; reconnect immediately.
+                continue
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                if status_code in (401, 403):
+                    self.connection_state = "disconnected"
+                    self.last_error = "微信登录凭据已失效（HTTP 401/403），请重新扫码连接。"
+                    self._record_event("system", "wechat", self.last_error)
+                    return
+                self.last_error = f"HTTP {status_code}: {exc}"
+                logger.warning("iLink HTTP error: %s (retry in %.1fs)", exc, backoff)
+                self._record_event("system", "wechat", f"长轮询异常（HTTP {status_code}），{backoff:.0f}s 后重连...")
+                await self.ilink.reset_connection_pool()
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 30.0)
             except Exception as exc:
                 self.last_error = str(exc)
                 logger.warning("iLink getupdates error: %s (retry in %.1fs)", exc, backoff)
-                self._record_event("system", "wechat", f"长轮询重连中：{exc}")
+                self._record_event("system", "wechat", f"网络抖动/连接中断，正在重建连接池（{backoff:.0f}s 后重连）：{exc}")
+                await self.ilink.reset_connection_pool()
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 30.0)
 

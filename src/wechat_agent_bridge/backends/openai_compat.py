@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+from pathlib import Path
+from typing import Any
+
 import httpx
 
-from .base import AgentBackend, ChatMessage
+from .base import AgentBackend, ChatMessage, MediaAttachment
 
 
 class OpenAICompatibleBackend(AgentBackend):
@@ -41,6 +45,7 @@ class OpenAICompatibleBackend(AgentBackend):
         session_id: str,
         prompt: str,
         history: list[ChatMessage],
+        attachments: list[MediaAttachment] | None = None,
     ) -> str:
         if not self.api_key:
             return (
@@ -49,13 +54,19 @@ class OpenAICompatibleBackend(AgentBackend):
                 "或发送 `/backend mock` 切换到演示模式。"
             )
 
-        messages: list[dict[str, str]] = [
+        messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt}
         ]
         # Keep the latest 20 messages to bound context size
         for item in history[-20:]:
             messages.append({"role": item.role, "content": item.content})
-        messages.append({"role": "user", "content": prompt})
+
+        image_parts = self._build_image_parts(attachments or [])
+        if image_parts:
+            user_content: Any = [{"type": "text", "text": prompt}, *image_parts]
+        else:
+            user_content = prompt
+        messages.append({"role": "user", "content": user_content})
 
         url = f"{self.api_base}/chat/completions"
         headers = {
@@ -76,3 +87,22 @@ class OpenAICompatibleBackend(AgentBackend):
             return "（模型返回内容为空）"
         content = choices[0].get("message", {}).get("content", "")
         return str(content).strip() or "（模型未输出文本）"
+
+    @staticmethod
+    def _build_image_parts(attachments: list[MediaAttachment]) -> list[dict[str, Any]]:
+        parts: list[dict[str, Any]] = []
+        for att in attachments:
+            if att.kind not in ("image", "sticker") or not att.local_path:
+                continue
+            path = Path(att.local_path)
+            if not path.is_file():
+                continue
+            mime = att.mime_type or "image/jpeg"
+            b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+            parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                }
+            )
+        return parts

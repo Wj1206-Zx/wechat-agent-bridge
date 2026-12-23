@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
-from .backends.base import AgentBackend, ChatMessage
+from .backends.base import AgentBackend, ChatMessage, MediaAttachment
 
 ReplyCallback = Callable[[str], Awaitable[None]]
 
@@ -74,6 +74,7 @@ class SessionManager:
         user_id: str,
         text: str,
         reply: ReplyCallback,
+        attachments: list[MediaAttachment] | None = None,
     ) -> None:
         """Process a single incoming message.
 
@@ -86,12 +87,13 @@ class SessionManager:
             return
 
         cleaned = text.strip()
-        if not cleaned:
+        media_list = list(attachments or [])
+        if not cleaned and not media_list:
             return
 
         session = self.get_session(user_id)
 
-        if cleaned.startswith("/"):
+        if cleaned.startswith("/") and not media_list:
             await self._handle_command(session, cleaned, reply)
             return
 
@@ -101,9 +103,9 @@ class SessionManager:
             )
             return
 
-        session.active_prompt = cleaned
+        session.active_prompt = cleaned or "[媒体消息]"
         task = asyncio.create_task(
-            self._run_agent_turn(session, cleaned, reply),
+            self._run_agent_turn(session, cleaned, media_list, reply),
             name=f"agent-turn-{user_id}-{session.session_id}",
         )
         session.active_task = task
@@ -133,7 +135,10 @@ class SessionManager:
                     await session.active_task
                 except asyncio.CancelledError:
                     pass
+            old_id = session.session_id
             new_id = session.reset()
+            for backend in self.backends.values():
+                backend.on_session_reset(old_id)
             await reply(f"✨ 已开启新会话（ID: `{new_id}`），上下文已清空。请直接发消息提问。")
             return
 
@@ -199,6 +204,7 @@ class SessionManager:
         self,
         session: UserSession,
         prompt: str,
+        attachments: list[MediaAttachment],
         reply: ReplyCallback,
     ) -> None:
         backend = self.backends[session.backend_name]
@@ -207,8 +213,11 @@ class SessionManager:
                 session_id=session.session_id,
                 prompt=prompt,
                 history=list(session.history),
+                attachments=attachments,
             )
-            session.history.append(ChatMessage(role="user", content=prompt))
+            session.history.append(
+                ChatMessage(role="user", content=prompt, attachments=attachments)
+            )
             session.history.append(ChatMessage(role="assistant", content=answer))
             await reply(answer)
         except asyncio.CancelledError:

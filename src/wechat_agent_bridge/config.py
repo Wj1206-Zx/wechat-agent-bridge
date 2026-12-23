@@ -27,10 +27,14 @@ class Settings(BaseSettings):
 
     default_backend: BackendName = "mock"
 
-    # Antigravity CLI backend
+    # Antigravity CLI / Desktop backend
     agy_cli_path: str = "agy"
     agy_workdir: str = ""
     agy_timeout_seconds: int = 300
+    agy_auto_archive_turns: bool = True
+
+    # Local media directory for decrypted WeChat images/voice/stickers
+    media_dir: str = "data/media"
 
     # OpenAI-compatible LLM backend
     llm_api_base: str = "https://api.openai.com/v1"

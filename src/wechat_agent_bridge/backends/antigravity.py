@@ -1,19 +1,27 @@
-"""Local Antigravity CLI (`agy`) backend with cooperative cancellation."""
+"""Local Antigravity backend supporting both Desktop LS API and `agy` CLI."""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import shutil
 from pathlib import Path
+from typing import Any
 
-from .base import AgentBackend, ChatMessage
+import httpx
+
+from .base import AgentBackend, ChatMessage, MediaAttachment
 
 
 class AntigravityBackend(AgentBackend):
-    """Invokes local Antigravity CLI (`agy`) as a subprocess.
+    """Connects to local Antigravity Desktop (ConversationService) or `agy` CLI.
 
-    When `/stop` cancels the asyncio Task, the spawned CLI process is terminated
-    immediately so no orphan background process remains.
+    Priority:
+    1. Antigravity Desktop local Language Server (`ANTIGRAVITY_LS_ADDRESS` +
+       `ANTIGRAVITY_CSRF_TOKEN`), which is automatically inherited when started
+       from Antigravity or as an Antigravity sidecar.
+    2. Standalone `agy` CLI binary in `PATH` or `AGY_CLI_PATH`.
     """
 
     name = "antigravity"
@@ -23,10 +31,28 @@ class AntigravityBackend(AgentBackend):
         cli_path: str = "agy",
         workdir: str = "",
         timeout_seconds: int = 300,
+        ls_address: str | None = None,
+        csrf_token: str | None = None,
+        app_data_dir: Path | None = None,
+        model: str = "flash",
+        auto_archive_turns: bool = True,
     ) -> None:
         self.cli_path = cli_path
         self.workdir = workdir
         self.timeout_seconds = timeout_seconds
+        self.ls_address = ls_address if ls_address is not None else os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
+        self.csrf_token = csrf_token if csrf_token is not None else os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
+        self.app_data_dir = app_data_dir or (Path.home() / ".gemini" / "antigravity")
+        self.model = model
+        self.auto_archive_turns = auto_archive_turns
+        # Maps WeChat session_id -> CLI conversation ID for `--resume` reuse
+        self._cli_conversations: dict[str, str] = {}
+
+    def on_session_reset(self, session_id: str) -> None:
+        self._cli_conversations.pop(session_id, None)
+
+    def _has_desktop_ls(self) -> bool:
+        return bool(self.ls_address and self.csrf_token)
 
     def _resolve_binary(self) -> str | None:
         if Path(self.cli_path).is_file():
@@ -34,40 +60,171 @@ class AntigravityBackend(AgentBackend):
         return shutil.which(self.cli_path)
 
     def health_summary(self) -> str:
+        if self._has_desktop_ls():
+            return f"antigravity: ready (Desktop API @ {self.ls_address})"
         resolved = self._resolve_binary()
         if resolved:
-            return f"antigravity: ready ({resolved})"
-        return f"antigravity: CLI '{self.cli_path}' 未在 PATH 中找到（可安装 agy 或使用 /backend openai）"
+            return f"antigravity: ready (CLI @ {resolved})"
+        return (
+            "antigravity: 未检测到 Desktop API 或 agy CLI"
+            "（请在 Antigravity 内启动本服务，或安装 agy CLI）"
+        )
 
     async def run(
         self,
         session_id: str,
         prompt: str,
         history: list[ChatMessage],
+        attachments: list[MediaAttachment] | None = None,
     ) -> str:
+        full_prompt = self._build_context_prompt(prompt, history, attachments or [])
+        if self._has_desktop_ls():
+            return await self._run_via_desktop_ls(session_id, full_prompt)
         binary = self._resolve_binary()
-        if not binary:
-            return (
-                f"⚠️ 未找到本地 Antigravity CLI（`{self.cli_path}`）。\n"
-                "请在 `.env` 中配置 `AGY_CLI_PATH`，或直接发送 `/backend openai` / `/backend mock` 切换引擎。"
-            )
+        if binary:
+            return await self._run_via_cli(session_id, binary, prompt, full_prompt)
+        return (
+            "⚠️ 未连接到本地 Antigravity（未检测到 Desktop API 环境变量，也未找到 `agy` CLI）。\n"
+            "• 方式 1：在 Antigravity 内启动本服务（自动继承本地连接）\n"
+            "• 方式 2：发送 `/backend openai` 使用通用大模型 API，或 `/backend mock` 演示模式"
+        )
 
-        # Build a concise context wrapper so multi-turn follow-ups stay coherent
+    @staticmethod
+    def _build_context_prompt(
+        prompt: str,
+        history: list[ChatMessage],
+        attachments: list[MediaAttachment],
+    ) -> str:
         context_lines: list[str] = []
-        recent = history[-6:]
+        recent = history[-8:]
         if recent:
-            context_lines.append("【本会话最近上下文】")
+            context_lines.append("【本微信会话历史上下文（请延续此会话，不要重复自我介绍）】")
             for msg in recent:
                 speaker = "用户" if msg.role == "user" else "助手"
                 context_lines.append(f"{speaker}: {msg.content}")
             context_lines.append("【当前新消息】")
         context_lines.append(prompt)
-        full_prompt = "\n".join(context_lines)
 
+        media_notes: list[str] = []
+        for att in attachments:
+            if att.local_path:
+                media_notes.append(
+                    f"- [{att.kind}] 本地文件已保存至 `{att.local_path}`（你可以直接读取/查看该文件）"
+                )
+            elif att.transcript:
+                media_notes.append(f"- [{att.kind}] 内容：{att.transcript}")
+        if media_notes:
+            context_lines.append("【附带的微信媒体文件】")
+            context_lines.extend(media_notes)
+        return "\n".join(context_lines)
+
+    async def _run_via_desktop_ls(self, session_id: str, full_prompt: str) -> str:
+        base = f"http://{self.ls_address}/product.v1.ConversationService"
+        headers = {
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": self.csrf_token,
+        }
+        create_body: dict[str, Any] = {
+            "title": f"WeChat [{session_id[:6]}]",
+            "model": self.model,
+            "tags": ["wechat-bridge"],
+            "prompt": [{"text": full_prompt}],
+        }
+        project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "")
+        if project_id:
+            create_body["projectId"] = project_id
+
+        # Bypass any local HTTP proxy when talking to loopback Language Server
+        async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
+            resp = await client.post(
+                f"{base}/CreateConversation",
+                headers=headers,
+                json=create_body,
+            )
+            resp.raise_for_status()
+            conv = resp.json().get("conversation") or {}
+            conv_id = str(conv.get("id", "")).strip()
+            if not conv_id:
+                return "❌ Antigravity Desktop 未返回会话 ID。"
+
+            elapsed = 0.0
+            poll_interval = 1.0
+            while elapsed < self.timeout_seconds:
+                await asyncio.sleep(poll_interval)
+                elapsed += poll_interval
+                st_resp = await client.post(
+                    f"{base}/GetConversation",
+                    headers=headers,
+                    json={"conversationId": conv_id},
+                )
+                st_resp.raise_for_status()
+                state = st_resp.json().get("state") or {}
+                run_state = str(state.get("runState", ""))
+                if run_state == "RUN_STATE_IDLE":
+                    break
+            else:
+                return f"⏱️ Antigravity 任务执行超过 {self.timeout_seconds} 秒，请在桌面端查看会话 {conv_id[:8]}。"
+
+            if self.auto_archive_turns:
+                try:
+                    await client.post(
+                        f"{base}/UpdateConversation",
+                        headers=headers,
+                        json={
+                            "conversationId": conv_id,
+                            "annotations": {"archived": True},
+                        },
+                    )
+                except Exception:
+                    pass
+
+        reply = self._read_last_assistant_reply(conv_id)
+        if reply:
+            return reply
+        return f"✅ Antigravity 已完成任务（会话 {conv_id[:8]}），但未读取到文本输出，请在桌面端查看。"
+
+    def _read_last_assistant_reply(self, conv_id: str) -> str:
+        transcript = (
+            self.app_data_dir
+            / "brain"
+            / conv_id
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        if not transcript.exists():
+            return ""
+        last_content = ""
+        try:
+            for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("type") == "PLANNER_RESPONSE" and entry.get("content"):
+                    last_content = str(entry["content"]).strip()
+        except Exception:
+            return ""
+        return last_content
+
+    async def _run_via_cli(
+        self,
+        session_id: str,
+        binary: str,
+        raw_prompt: str,
+        full_prompt: str,
+    ) -> str:
+        existing_conv = self._cli_conversations.get(session_id)
+        if existing_conv:
+            cmd = [binary, "--resume", existing_conv, "-p", raw_prompt]
+        else:
+            cmd = [binary, "-p", full_prompt]
         proc = await asyncio.create_subprocess_exec(
-            binary,
-            "-p",
-            full_prompt,
+            *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=self.workdir or None,

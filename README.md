@@ -23,10 +23,10 @@ flowchart LR
 
 ## 核心特性
 
-* **官方 iLink 协议接入**：完整实现 `get_bot_qrcode`、`get_qrcode_status`、`getupdates`（35s 长轮询 + 游标持久化）、`sendmessage`（携带 `context_token` / `client_id` / `X-WECHAT-UIN` 防静默丢包 + 超长文本自动分段）。
+* **官方 iLink 协议与多模态接收**：完整实现 `get_bot_qrcode`、`get_qrcode_status`、`getupdates`（长轮询超时零延迟续连、断网/切代理自动重建连接池、401 自动识别失效、游标持久化）、`sendmessage`（防静默丢包 + 超长文本自动分段）；支持接收**文本、微信语音（自动提取 ASR 转文字）、图片（腾讯 CDN AES-128-ECB 自动解密）、表情包与文件附件**。
 * **双引擎可插拔架构**：
-  * `antigravity`：调用本地 `agy` CLI，支持 `/stop` 时立即终止子进程，不留僵尸进程。
-  * `openai`：支持 OpenAI、Gemini OpenAI 兼容端点、DeepSeek、通义千问等所有 `/chat/completions` 接口。
+  * `antigravity`：自动直连本机 **Antigravity Desktop**（无需单独装 `agy` CLI，支持多轮上下文衔接 + 临时单轮会话自动归档防刷屏），也支持 `agy` CLI（`--resume` 复用会话）且 `/stop` 时立即终止子进程。
+  * `openai`：支持 OpenAI、Gemini OpenAI 兼容端点、DeepSeek、通义千问等所有 `/chat/completions` 接口，并自动将解密后的微信图片/表情包以多模态 `image_url` 发给视觉模型。
   * `mock`：内置零配置演示模式，输入包含「慢」的文本可模拟长任务并实测 `/stop` 中断。
 * **安全白名单**：默认仅放行扫码绑定的本人微信账号（或 `.env` 中 `ALLOW_FROM` 指定的用户），防止陌生人触发本机 Agent。
 * **本地 Web 控制台**：内置本地 SVG 二维码渲染（零外部 CDN 依赖）、连接状态监控、实时消息日志和仿真微信聊天气泡测试区。
