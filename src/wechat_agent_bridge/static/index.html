@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>微信 IM · WeChat Agent Bridge</title>
+  <style>
+    :root {
+      --bg: #f6f8f7;
+      --card: #ffffff;
+      --border: #e5e7eb;
+      --text: #111827;
+      --muted: #6b7280;
+      --wechat: #07c160;
+      --wechat-dark: #06ad56;
+      --wechat-soft: #ecfdf3;
+      --bubble-user: #95ec69;
+      --bubble-bot: #ffffff;
+      --chat-bg: #ededed;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 20px 40px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .logo {
+      width: 48px;
+      height: 48px;
+      border-radius: 14px;
+      background: var(--wechat-soft);
+      border: 1px solid #ccefd9;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 24px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+    }
+    .brand p {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      background: #f3f4f6;
+      color: #374151;
+    }
+    .badge.connected { background: var(--wechat-soft); color: #047857; }
+    .badge.waiting { background: #fef3c7; color: #92400e; }
+    .badge.error { background: #fee2e2; color: #991b1b; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 880px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+    }
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 16px;
+    }
+    .desc {
+      margin: 0 0 16px;
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--muted);
+    }
+    .qr-box {
+      border: 1px dashed #d1d5db;
+      border-radius: 14px;
+      min-height: 220px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      background: #fafafa;
+      margin-bottom: 14px;
+      text-align: center;
+    }
+    .qr-box img {
+      width: 188px;
+      height: 188px;
+      border-radius: 8px;
+      background: #fff;
+      padding: 6px;
+      border: 1px solid var(--border);
+    }
+    .btn-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    button {
+      border: none;
+      border-radius: 10px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .btn-primary { background: var(--wechat); color: #fff; }
+    .btn-primary:hover { background: var(--wechat-dark); }
+    .btn-secondary { background: #f3f4f6; color: #374151; }
+    .btn-secondary:hover { background: #e5e7eb; }
+    .btn-danger { background: #fee2e2; color: #b91c1c; }
+    .btn-danger:hover { background: #fecaca; }
+
+    .meta-list {
+      margin: 16px 0 0;
+      padding: 12px 0 0;
+      border-top: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--muted);
+      display: grid;
+      gap: 8px;
+    }
+    .meta-item {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .meta-item strong { color: var(--text); font-weight: 600; }
+
+    /* WeChat Simulator Panel */
+    .chat-card {
+      padding: 0;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      height: 620px;
+    }
+    .chat-header {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: #fff;
+    }
+    .chat-header-title {
+      font-weight: 700;
+      font-size: 15px;
+    }
+    .chat-header-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .quick-cmds {
+      padding: 8px 14px;
+      background: #fafafa;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .chip {
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #eef2ff;
+      color: #3730a3;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid #e0e7ff;
+    }
+    .chip:hover { background: #e0e7ff; }
+    .chat-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      background: var(--chat-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .msg-row {
+      display: flex;
+      flex-direction: column;
+      max-width: 82%;
+    }
+    .msg-row.user { align-self: flex-end; align-items: flex-end; }
+    .msg-row.assistant { align-self: flex-start; align-items: flex-start; }
+    .bubble {
+      padding: 10px 13px;
+      border-radius: 12px;
+      font-size: 13.5px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      box-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+    }
+    .msg-row.user .bubble { background: var(--bubble-user); }
+    .msg-row.assistant .bubble { background: var(--bubble-bot); }
+    .msg-time {
+      font-size: 11px;
+      color: #6b7280;
+      margin-top: 3px;
+      padding: 0 4px;
+    }
+    .chat-input {
+      display: flex;
+      gap: 10px;
+      padding: 12px 14px;
+      border-top: 1px solid var(--border);
+      background: #fff;
+    }
+    .chat-input input {
+      flex: 1;
+      border: 1px solid #d1d5db;
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 13.5px;
+      outline: none;
+    }
+    .chat-input input:focus { border-color: var(--wechat); }
+
+    .log-box {
+      margin-top: 18px;
+      background: #111827;
+      color: #d1d5db;
+      border-radius: 12px;
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .log-line { margin: 2px 0; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="brand">
+        <div class="logo">💬</div>
+        <div>
+          <h1>微信 IM · Agent Bridge</h1>
+          <p>扫码连接个人微信（腾讯 iLink 协议），在微信私聊中直接向 AI Agent 提问或交办任务</p>
+        </div>
+      </div>
+      <div id="connBadge" class="badge">未连接微信</div>
+    </div>
+
+    <div class="grid">
+      <!-- Left: WeChat QR & Engine Status -->
+      <div class="card">
+        <h2>连接个人微信（iLink Bot）</h2>
+        <p class="desc">点击下方按钮获取登录二维码，使用手机微信扫码授权即可在私聊中发送消息。用 <code>/new</code> 新建会话，用 <code>/stop</code> 停止当前任务。</p>
+        <div id="qrBox" class="qr-box">
+          <div style="color:#6b7280;font-size:13px;">尚未生成二维码<br/>点击「扫码连接微信」开始绑定</div>
+        </div>
+        <div class="btn-row">
+          <button class="btn-primary" onclick="requestQR()">扫码连接微信</button>
+          <button class="btn-danger" onclick="disconnectWeChat()">断开连接</button>
+        </div>
+
+        <div class="meta-list">
+          <div class="meta-item"><span>绑定账号</span><strong id="boundUser">未绑定</strong></div>
+          <div class="meta-item"><span>默认引擎</span><strong id="defaultBackend">-</strong></div>
+          <div class="meta-item"><span>Antigravity</span><strong id="bgAntigravity">-</strong></div>
+          <div class="meta-item"><span>OpenAI API</span><strong id="bgOpenai">-</strong></div>
+        </div>
+      </div>
+
+      <!-- Right: Local WeChat Sandbox -->
+      <div class="card chat-card">
+        <div class="chat-header">
+          <div>
+            <div class="chat-header-title">微信私聊沙盒（本地免扫码体验）</div>
+            <div id="sandboxMeta" class="chat-header-sub">会话 ID: - · 引擎: -</div>
+          </div>
+          <button class="btn-secondary" onclick="clearSandbox()">清屏</button>
+        </div>
+        <div class="quick-cmds">
+          <span style="font-size:12px;color:#6b7280;">快捷指令：</span>
+          <span class="chip" onclick="sendQuick('/new')">/new 新建会话</span>
+          <span class="chip" onclick="sendQuick('/stop')">/stop 停止任务</span>
+          <span class="chip" onclick="sendQuick('/status')">/status 状态</span>
+          <span class="chip" onclick="sendQuick('/help')">/help 帮助</span>
+          <span class="chip" onclick="sendQuick('帮我执行一个慢任务')">测试慢任务</span>
+        </div>
+        <div id="chatBody" class="chat-body"></div>
+        <div class="chat-input">
+          <input id="msgInput" type="text" placeholder="输入消息或指令（例如 /new、/stop、/backend openai）..." onkeydown="if(event.key==='Enter') sendInput()" />
+          <button class="btn-primary" onclick="sendInput()">发送</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="log-box" id="eventLog"></div>
+  </div>
+
+  <script>
+    let lastMsgCount = 0;
+
+    async function fetchStatus() {
+      try {
+        const res = await fetch('/api/status');
+        const data = await res.json();
+        renderStatus(data);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    function renderStatus(data) {
+      const badge = document.getElementById('connBadge');
+      const stateMap = {
+        disconnected: ['未连接微信', 'badge'],
+        qr_waiting: ['等待手机扫码...', 'badge waiting'],
+        scanned: ['已扫码，请在手机确认', 'badge waiting'],
+        connected: ['已连接个人微信', 'badge connected'],
+        error: ['连接异常', 'badge error']
+      };
+      const [label, cls] = stateMap[data.connection_state] || [data.connection_state, 'badge'];
+      badge.textContent = label;
+      badge.className = cls;
+
+      const qrBox = document.getElementById('qrBox');
+      if (data.connection_state === 'connected') {
+        qrBox.innerHTML = '<div style="color:#047857;font-weight:600;font-size:14px;">✅ 个人微信已连接<br/><span style="font-weight:400;font-size:12px;color:#6b7280;">可直接打开微信私聊发送消息</span></div>';
+      } else if (data.qr && data.qr.qr_svg_data_uri) {
+        qrBox.innerHTML = `<img src="${data.qr.qr_svg_data_uri}" alt="WeChat QR" /><div style="margin-top:8px;font-size:12px;color:#6b7280;">请使用手机微信扫码并确认授权</div>`;
+      } else if (data.last_error) {
+        qrBox.innerHTML = `<div style="color:#b91c1c;font-size:12.5px;">${escapeHtml(data.last_error)}</div>`;
+      }
+
+      document.getElementById('boundUser').textContent = data.bound_user_id || '未绑定';
+      document.getElementById('defaultBackend').textContent = data.default_backend;
+      document.getElementById('bgAntigravity').textContent = data.backends.antigravity || '-';
+      document.getElementById('bgOpenai').textContent = data.backends.openai || '-';
+
+      const sb = data.sandbox;
+      document.getElementById('sandboxMeta').textContent =
+        `会话 ID: ${sb.session_id} · 引擎: ${sb.backend} · 状态: ${sb.running ? '思考/执行中...' : '空闲'}`;
+
+      const chatBody = document.getElementById('chatBody');
+      if (sb.messages.length !== lastMsgCount) {
+        lastMsgCount = sb.messages.length;
+        chatBody.innerHTML = sb.messages.map(m => `
+          <div class="msg-row ${m.role}">
+            <div class="bubble">${escapeHtml(m.text)}</div>
+            <div class="msg-time">${m.time}</div>
+          </div>
+        `).join('');
+        chatBody.scrollTop = chatBody.scrollHeight;
+      }
+
+      const logBox = document.getElementById('eventLog');
+      logBox.innerHTML = (data.events || []).map(ev =>
+        `<div class="log-line">[${ev.timestamp}] [${ev.direction.toUpperCase()}] (${escapeHtml(ev.user_id)}) ${escapeHtml(ev.content)}</div>`
+      ).join('') || '<div class="log-line">[SYSTEM] 服务已就绪，等待消息或扫码...</div>';
+    }
+
+    async function requestQR() {
+      const qrBox = document.getElementById('qrBox');
+      qrBox.innerHTML = '<div style="color:#6b7280;font-size:13px;">正在向微信 iLink 网关申请二维码...</div>';
+      const res = await fetch('/api/wechat/qr', { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json();
+        qrBox.innerHTML = `<div style="color:#b91c1c;font-size:12.5px;">${escapeHtml(err.detail || '申请失败')}</div>`;
+        return;
+      }
+      await fetchStatus();
+    }
+
+    async function disconnectWeChat() {
+      await fetch('/api/wechat/disconnect', { method: 'POST' });
+      await fetchStatus();
+    }
+
+    async function sendQuick(text) {
+      await fetch('/api/sandbox/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text })
+      });
+      await fetchStatus();
+    }
+
+    async function sendInput() {
+      const input = document.getElementById('msgInput');
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = '';
+      await sendQuick(text);
+    }
+
+    async function clearSandbox() {
+      await fetch('/api/sandbox/clear', { method: 'POST' });
+      lastMsgCount = -1;
+      await fetchStatus();
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    fetchStatus();
+    setInterval(fetchStatus, 1200);
+  </script>
+</body>
+</html>

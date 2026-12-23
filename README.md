@@ -1,0 +1,86 @@
+# WeChat Agent Bridge（微信 IM × AI Agent 桥接器）
+
+通过腾讯官方合规的 **微信 iLink Bot 协议**（`ilinkai.weixin.qq.com`），扫码连接个人微信账号，让你在微信私聊中直接向本地 **Antigravity Agent** 或任意 **OpenAI 兼容大模型 API** 提问、交办任务与多轮追问。
+
+> 支持 `/new` 新建会话、`/stop` 实时中断当前任务、`/backend` 动态切换 AI 引擎，并自带**本地可视化控制台 + 免扫码仿真微信沙盒**。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    WX["手机个人微信（私聊）"] <-->|HTTPS 长轮询 / sendmessage| IL["腾讯 iLink 网关<br/>ilinkai.weixin.qq.com"]
+    IL <-->|getupdates + context_token| BS["BridgeService<br/>扫码鉴权 / 游标持久化 / 重连"]
+    UI["Web 控制台 & 仿真微信沙盒<br/>FastAPI + HTML"] <--> BS
+    BS --> SM["SessionManager<br/>白名单 / 多轮上下文 / /new & /stop 中断"]
+    SM --> B1["AntigravityBackend<br/>本地 agy CLI 子进程"]
+    SM --> B2["OpenAICompatibleBackend<br/>OpenAI / Gemini / DeepSeek"]
+    SM --> B3["MockBackend<br/>零配置本地演示模式"]
+```
+
+---
+
+## 核心特性
+
+* **官方 iLink 协议接入**：完整实现 `get_bot_qrcode`、`get_qrcode_status`、`getupdates`（35s 长轮询 + 游标持久化）、`sendmessage`（携带 `context_token` / `client_id` / `X-WECHAT-UIN` 防静默丢包 + 超长文本自动分段）。
+* **双引擎可插拔架构**：
+  * `antigravity`：调用本地 `agy` CLI，支持 `/stop` 时立即终止子进程，不留僵尸进程。
+  * `openai`：支持 OpenAI、Gemini OpenAI 兼容端点、DeepSeek、通义千问等所有 `/chat/completions` 接口。
+  * `mock`：内置零配置演示模式，输入包含「慢」的文本可模拟长任务并实测 `/stop` 中断。
+* **安全白名单**：默认仅放行扫码绑定的本人微信账号（或 `.env` 中 `ALLOW_FROM` 指定的用户），防止陌生人触发本机 Agent。
+* **本地 Web 控制台**：内置本地 SVG 二维码渲染（零外部 CDN 依赖）、连接状态监控、实时消息日志和仿真微信聊天气泡测试区。
+
+---
+
+## 快速开始
+
+### 1. 创建虚拟环境并安装依赖（Python >= 3.11）
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+```
+
+### 2. 配置环境变量
+
+```powershell
+Copy-Item .env.example .env
+```
+
+按需编辑 `.env`：
+* 想接通用大模型：将 `DEFAULT_BACKEND=openai`，填入 `LLM_API_BASE`、`LLM_API_KEY`、`LLM_MODEL`
+* 想接本地 Antigravity CLI：将 `DEFAULT_BACKEND=antigravity`，配置 `AGY_CLI_PATH`
+* 想零配置直接体验：保持 `DEFAULT_BACKEND=mock`
+
+### 3. 启动服务
+
+```powershell
+wechat-bridge
+```
+
+打开浏览器访问 `http://127.0.0.1:8765`：
+* 点击 **扫码连接微信**，用手机微信扫码授权即可在私聊中使用。
+* 也可以直接在右侧 **微信私聊沙盒** 中测试多轮对话、`/new` 和 `/stop`。
+
+---
+
+## 聊天指令速查
+
+| 指令 | 作用 |
+| :--- | :--- |
+| 直接发消息 | 向当前引擎提问或交办任务（自动维护多轮上下文） |
+| `/new` | 立即终止当前任务（如有）并开启全新会话 |
+| `/stop` | 立即停止正在执行的 AI 任务 |
+| `/backend <name>` | 切换当前会话引擎（`antigravity` / `openai` / `mock`） |
+| `/status` | 查看会话 ID、当前引擎、轮次与任务状态 |
+| `/help` | 查看指令帮助 |
+
+---
+
+## 运行测试
+
+```powershell
+pytest -v
+```
