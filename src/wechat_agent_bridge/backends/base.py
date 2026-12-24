@@ -28,6 +28,15 @@ class ChatMessage:
     attachments: list[MediaAttachment] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class BackendReply:
+    """Structured backend reply carrying both text and actual model badge."""
+
+    text: str
+    model_label: str = ""
+    raw_model: str = ""
+
+
 class AgentBackend(ABC):
     """Common interface implemented by all pluggable AI backends."""
 
@@ -40,12 +49,34 @@ class AgentBackend(ABC):
         prompt: str,
         history: list[ChatMessage],
         attachments: list[MediaAttachment] | None = None,
+        model_override: str | None = None,
     ) -> str:
         """Execute a user prompt within a session and return the assistant reply.
 
         Implementations should respect `asyncio.CancelledError` promptly so that
         the `/stop` command can abort running tasks cleanly.
         """
+
+    async def run_with_meta(
+        self,
+        session_id: str,
+        prompt: str,
+        history: list[ChatMessage],
+        attachments: list[MediaAttachment] | None = None,
+        model_override: str | None = None,
+    ) -> BackendReply:
+        """Execute a prompt and return text plus model display metadata."""
+        text = await self.run(
+            session_id=session_id,
+            prompt=prompt,
+            history=history,
+            attachments=attachments,
+            model_override=model_override,
+        )
+        return BackendReply(text=text, model_label=self.describe_model(model_override))
+
+    def describe_model(self, model_override: str | None = None) -> str:
+        return f"{self.name} · {model_override}" if model_override else self.name
 
     def on_session_reset(self, session_id: str) -> None:
         """Optional hook called when `/new` resets a user session."""

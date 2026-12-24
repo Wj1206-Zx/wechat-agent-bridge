@@ -235,6 +235,7 @@ class ILinkClient:
         self.bot_token = bot_token
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(timeout=45.0)
+        self._typing_tickets: dict[str, str] = {}
 
     async def reset_connection_pool(self) -> None:
         """Rebuild the underlying httpx client after network/proxy disruptions."""
@@ -453,6 +454,54 @@ class ILinkClient:
         )
         send_resp.raise_for_status()
         return send_resp.json()
+
+    async def get_typing_ticket(self, user_id: str, context_token: str) -> str:
+        """Fetch (and cache) the per-user typing_ticket from `/ilink/bot/getconfig`."""
+        cached = self._typing_tickets.get(user_id)
+        if cached:
+            return cached
+        payload = {
+            "ilink_user_id": user_id,
+            "context_token": context_token,
+            "base_info": {"channel_version": self.channel_version},
+        }
+        resp = await self._client.post(
+            f"{self.base_url}/ilink/bot/getconfig",
+            json=payload,
+            headers=self.build_headers(require_auth=True),
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        ticket = str(resp.json().get("typing_ticket") or "").strip()
+        if ticket:
+            self._typing_tickets[user_id] = ticket
+        return ticket
+
+    async def send_typing(
+        self,
+        user_id: str,
+        context_token: str,
+        *,
+        typing: bool = True,
+    ) -> dict[str, Any] | None:
+        """Show (`status=1`) or clear (`status=2`) '对方正在输入…' in WeChat."""
+        ticket = await self.get_typing_ticket(user_id, context_token)
+        if not ticket:
+            return None
+        payload = {
+            "ilink_user_id": user_id,
+            "typing_ticket": ticket,
+            "status": 1 if typing else 2,
+            "base_info": {"channel_version": self.channel_version},
+        }
+        resp = await self._client.post(
+            f"{self.base_url}/ilink/bot/sendtyping",
+            json=payload,
+            headers=self.build_headers(require_auth=True),
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
 
     async def download_media_attachment(
         self,

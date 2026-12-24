@@ -255,12 +255,21 @@ class BridgeService:
                             image_path=png_path,
                         )
 
+                    async def _on_typing(
+                        is_typing: bool,
+                        *,
+                        uid: str = msg.from_user_id,
+                        ctx: str = msg.context_token,
+                    ) -> None:
+                        await self.ilink.send_typing(uid, ctx, typing=is_typing)
+
                     await self.session_manager.handle_message(
                         user_id=msg.from_user_id,
                         text=msg.text,
                         reply=_reply,
                         attachments=downloaded_attachments,
                         reply_image=_reply_image,
+                        on_typing=_on_typing,
                     )
             except asyncio.CancelledError:
                 raise

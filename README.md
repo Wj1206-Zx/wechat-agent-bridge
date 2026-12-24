@@ -74,6 +74,7 @@ wechat-bridge
 | 直接发消息 | 向当前引擎提问或交办任务（自动维护多轮上下文） |
 | `/new` | 立即终止当前任务（如有）并开启全新会话 |
 | `/stop` | 立即停止正在执行的 AI 任务 |
+| `/model <name>` | 实时切换模型（支持 `he` / `ne` / `ca` / `hy` / `pro` / `flash` / `default`，回复与公式图底部会标注实际模型） |
 | `/backend <name>` | 切换当前会话引擎（`antigravity` / `openai` / `mock`） |
 | `/status` | 查看会话 ID、当前引擎、轮次与任务状态 |
 | `/help` | 查看指令帮助 |

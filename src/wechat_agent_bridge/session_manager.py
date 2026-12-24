@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 ReplyCallback = Callable[[str], Awaitable[None]]
 ImageReplyCallback = Callable[[Path, str], Awaitable[None]]
+TypingCallback = Callable[[bool], Awaitable[None]]
 
 
 @dataclass
@@ -24,6 +25,8 @@ class UserSession:
     user_id: str
     session_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     backend_name: str = "mock"
+    model_override: str | None = None
+    last_model_label: str = ""
     history: list[ChatMessage] = field(default_factory=list)
     active_task: asyncio.Task[None] | None = None
     active_prompt: str = ""
@@ -34,12 +37,14 @@ class UserSession:
     pending_timer: asyncio.Task[None] | None = None
     pending_reply: ReplyCallback | None = None
     pending_reply_image: ImageReplyCallback | None = None
+    pending_typing: TypingCallback | None = None
 
     # Queue for messages that arrive while a task is already running (never drop images/text)
     queued_attachments: list[MediaAttachment] = field(default_factory=list)
     queued_texts: list[str] = field(default_factory=list)
     queued_reply: ReplyCallback | None = None
     queued_reply_image: ImageReplyCallback | None = None
+    queued_typing: TypingCallback | None = None
 
     def clear_buffers(self) -> None:
         if self.pending_timer and not self.pending_timer.done():
@@ -49,10 +54,12 @@ class UserSession:
         self.pending_texts.clear()
         self.pending_reply = None
         self.pending_reply_image = None
+        self.pending_typing = None
         self.queued_attachments.clear()
         self.queued_texts.clear()
         self.queued_reply = None
         self.queued_reply_image = None
+        self.queued_typing = None
 
     def reset(self) -> str:
         self.clear_buffers()
@@ -97,6 +104,7 @@ class SessionManager:
         text_merge_delay: float = 2.0,
         render_math_dir: Path | None = None,
         math_image_enabled: bool = True,
+        show_model_badge: bool = True,
     ) -> None:
         if default_backend not in backends:
             raise ValueError(f"Unknown default backend: {default_backend}")
@@ -107,6 +115,7 @@ class SessionManager:
         self.text_merge_delay = text_merge_delay
         self.render_math_dir = render_math_dir
         self.math_image_enabled = math_image_enabled
+        self.show_model_badge = show_model_badge
         self._sessions: dict[str, UserSession] = {}
 
     def get_session(self, user_id: str) -> UserSession:
@@ -134,6 +143,7 @@ class SessionManager:
         reply: ReplyCallback,
         attachments: list[MediaAttachment] | None = None,
         reply_image: ImageReplyCallback | None = None,
+        on_typing: TypingCallback | None = None,
     ) -> None:
         """Process a single incoming message."""
         if not self.is_allowed(user_id):
@@ -160,6 +170,7 @@ class SessionManager:
                 session.queued_attachments.extend(media_list)
             session.queued_reply = reply
             session.queued_reply_image = reply_image
+            session.queued_typing = on_typing
             if first_queued:
                 await reply("📥 已收到并加入队列，上一轮完成后将自动处理（发送 `/stop` 可立即中断当前任务）。")
             return
@@ -177,6 +188,7 @@ class SessionManager:
                 session.pending_attachments.extend(media_list)
             session.pending_reply = reply
             session.pending_reply_image = reply_image
+            session.pending_typing = on_typing
 
             # If we now have BOTH real text and media buffered, flush immediately!
             has_real_text = any(not _is_media_only_text(t) for t in session.pending_texts)
@@ -193,7 +205,7 @@ class SessionManager:
             )
             return
 
-        self._launch_turn(session, cleaned, media_list, reply, reply_image)
+        self._launch_turn(session, cleaned, media_list, reply, reply_image, on_typing)
 
     async def wait_for_user(self, user_id: str) -> None:
         """Await pending debounce timers, active tasks, and queued follow-ups (for tests/CLI)."""
@@ -224,10 +236,11 @@ class SessionManager:
         media_list: list[MediaAttachment],
         reply: ReplyCallback,
         reply_image: ImageReplyCallback | None = None,
+        on_typing: TypingCallback | None = None,
     ) -> None:
         session.active_prompt = prompt or "[媒体消息]"
         task = asyncio.create_task(
-            self._run_agent_turn(session, prompt, media_list, reply, reply_image),
+            self._run_agent_turn(session, prompt, media_list, reply, reply_image, on_typing),
             name=f"agent-turn-{session.user_id}-{session.session_id}",
         )
         session.active_task = task
@@ -244,11 +257,13 @@ class SessionManager:
         prompt = "\n".join(session.pending_texts).strip() or "[用户发送了媒体消息]"
         reply = session.pending_reply
         reply_image = session.pending_reply_image
+        on_typing = session.pending_typing
         session.pending_attachments.clear()
         session.pending_texts.clear()
         session.pending_reply = None
         session.pending_reply_image = None
-        self._launch_turn(session, prompt, media_list, reply, reply_image)
+        session.pending_typing = None
+        self._launch_turn(session, prompt, media_list, reply, reply_image, on_typing)
 
     async def _flush_pending_after_delay(self, session: UserSession, delay: float) -> None:
         try:
@@ -322,15 +337,44 @@ class SessionManager:
             )
             return
 
+        if cmd == "/model":
+            backend = self.backends[session.backend_name]
+            if len(parts) < 2:
+                current_desc = session.last_model_label or backend.describe_model(session.model_override)
+                await reply(
+                    f"🤖 当前模型：{current_desc}\n"
+                    "切换指令示例：\n"
+                    "• `/model he` 或 `/model helium`（Gemini Helium）\n"
+                    "• `/model ne` 或 `/model neon`（Gemini 4 Neon）\n"
+                    "• `/model ca` 或 `/model carbon`（Gemini 4 Carbon）\n"
+                    "• `/model hy` 或 `/model hydrogen`（Gemini 4 Hydrogen）\n"
+                    "• `/model flash` / `/model pro` / `/model default`"
+                )
+                return
+            target_model = parts[1].strip()
+            if target_model.lower() in ("default", "reset", "auto"):
+                session.model_override = None
+                await reply(f"✅ 已恢复引擎默认模型（{backend.describe_model(None)}）。")
+            else:
+                session.model_override = target_model
+                await reply(
+                    f"✅ 已切换目标模型为：`{target_model}`（预计：{backend.describe_model(target_model)}）。\n"
+                    "实际执行模型会在每条回复末尾实时标注。"
+                )
+            return
+
         if cmd == "/status":
             running = bool(session.active_task and not session.active_task.done())
             state = f"执行中（{session.active_prompt[:20]}...）" if running else "空闲"
             turns = len(session.history) // 2
             queued = len(session.queued_texts) + len(session.queued_attachments)
+            backend = self.backends[session.backend_name]
+            model_desc = session.last_model_label or backend.describe_model(session.model_override)
             await reply(
                 f"📊 会话状态\n"
                 f"• 会话 ID：`{session.session_id}`\n"
                 f"• 当前引擎：`{session.backend_name}`\n"
+                f"• 当前模型：{model_desc}\n"
                 f"• 已完成轮次：{turns}\n"
                 f"• 队列待处理：{queued}\n"
                 f"• 任务状态：{state}"
@@ -343,12 +387,30 @@ class SessionManager:
                 "• 直接发消息 / 图片 / 语音：自动合并连发内容并保持多轮上下文\n"
                 "• `/new`：新建会话并清空历史上下文\n"
                 "• `/stop`：立即停止当前正在执行的任务\n"
+                "• `/model <name>`：实时切换模型（如 `he` / `ne` / `ca` / `hy` / `pro` / `flash`）\n"
                 "• `/backend <name>`：切换 AI 引擎（antigravity / openai / mock）\n"
-                "• `/status`：查看当前会话与引擎状态"
+                "• `/status`：查看当前会话、模型与引擎状态"
             )
             return
 
         await reply(f"❓ 未知指令 `{cmd}`，发送 `/help` 查看支持的指令。")
+
+    @staticmethod
+    async def _typing_heartbeat(on_typing: TypingCallback) -> None:
+        """Keep WeChat '对方正在输入…' active while the AI task is running."""
+        try:
+            while True:
+                try:
+                    await on_typing(True)
+                except Exception as exc:
+                    logger.debug("send_typing heartbeat failed: %s", exc)
+                await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            try:
+                await on_typing(False)
+            except Exception:
+                pass
+            raise
 
     async def _run_agent_turn(
         self,
@@ -357,15 +419,25 @@ class SessionManager:
         attachments: list[MediaAttachment],
         reply: ReplyCallback,
         reply_image: ImageReplyCallback | None = None,
+        on_typing: TypingCallback | None = None,
     ) -> None:
         backend = self.backends[session.backend_name]
+        typing_task: asyncio.Task[None] | None = None
+        if on_typing is not None:
+            typing_task = asyncio.create_task(self._typing_heartbeat(on_typing))
+
         try:
-            answer = await backend.run(
+            result = await backend.run_with_meta(
                 session_id=session.session_id,
                 prompt=prompt,
                 history=list(session.history),
                 attachments=attachments,
+                model_override=session.model_override,
             )
+            answer = result.text
+            model_label = result.model_label or backend.describe_model(session.model_override)
+            session.last_model_label = model_label
+
             session.history.append(
                 ChatMessage(role="user", content=prompt, attachments=attachments)
             )
@@ -379,18 +451,33 @@ class SessionManager:
                 and has_complex_math(answer)
             ):
                 try:
-                    png_path = await render_markdown_math_to_png(answer, self.render_math_dir)
+                    footer = f"WeChat Agent Bridge · {model_label}"
+                    png_path = await render_markdown_math_to_png(
+                        answer,
+                        self.render_math_dir,
+                        footer_text=footer,
+                    )
                     await reply_image(png_path, answer)
                     return
                 except Exception as exc:
                     logger.warning("Math image render/send failed, falling back to text: %s", exc)
 
-            await reply(format_for_wechat(answer))
+            formatted = format_for_wechat(answer)
+            if self.show_model_badge and model_label:
+                formatted = f"{formatted}\n\n—— {model_label}"
+            await reply(formatted)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             await reply(f"❌ 执行任务时发生错误：{exc}")
         finally:
+            if typing_task and not typing_task.done():
+                typing_task.cancel()
+                try:
+                    await typing_task
+                except asyncio.CancelledError:
+                    pass
+
             session.active_prompt = ""
             if session.active_task is asyncio.current_task():
                 session.active_task = None
@@ -401,8 +488,17 @@ class SessionManager:
                 next_media = list(session.queued_attachments)
                 next_reply = session.queued_reply
                 next_reply_image = session.queued_reply_image
+                next_typing = session.queued_typing
                 session.queued_texts.clear()
                 session.queued_attachments.clear()
                 session.queued_reply = None
                 session.queued_reply_image = None
-                self._launch_turn(session, next_prompt, next_media, next_reply, next_reply_image)
+                session.queued_typing = None
+                self._launch_turn(
+                    session,
+                    next_prompt,
+                    next_media,
+                    next_reply,
+                    next_reply_image,
+                    next_typing,
+                )

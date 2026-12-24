@@ -177,7 +177,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
   <div class="wrap">
     <div class="card">
       <div id="content"></div>
-      <div class="footer">WeChat Agent Bridge · 高清公式排版</div>
+      <div class="footer">__FOOTER_TEXT__</div>
     </div>
   </div>
   <script>
@@ -224,13 +224,21 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
 </html>"""
 
 
-def build_render_html(markdown_text: str) -> str:
+def build_render_html(
+    markdown_text: str,
+    footer_text: str = "WeChat Agent Bridge · 高清公式排版",
+) -> str:
     """Build a self-contained offline HTML document rendering Markdown + KaTeX."""
     katex_css = (KATEX_DIR / "katex.min.css").resolve().as_uri()
     katex_js = (KATEX_DIR / "katex.min.js").resolve().as_uri()
     auto_render_js = (KATEX_DIR / "auto-render.min.js").resolve().as_uri()
     marked_js = (ASSETS_DIR / "marked.min.js").resolve().as_uri()
     encoded_md = json.dumps(markdown_text, ensure_ascii=False)
+    safe_footer = (
+        footer_text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
 
     return (
         _HTML_TEMPLATE.replace("__KATEX_CSS__", katex_css)
@@ -239,6 +247,7 @@ def build_render_html(markdown_text: str) -> str:
         .replace("__AUTO_RENDER_JS__", auto_render_js)
         .replace("__CANVAS_BG__", CANVAS_BG_HEX)
         .replace("__ENCODED_MD__", encoded_md)
+        .replace("__FOOTER_TEXT__", safe_footer)
     )
 
 
@@ -275,6 +284,7 @@ async def render_markdown_math_to_png(
     *,
     width: int = 820,
     max_height: int = 6400,
+    footer_text: str = "WeChat Agent Bridge · 高清公式排版",
 ) -> Path:
     """Render Markdown + LaTeX into a crisp 2x Retina PNG image."""
     browser = find_browser_executable()
@@ -291,7 +301,7 @@ async def render_markdown_math_to_png(
         tmp_root = Path(tempfile.gettempdir())
     tmp_root.mkdir(parents=True, exist_ok=True)
     html_file = (tmp_root / f"render_{uuid.uuid4().hex[:8]}.html").resolve()
-    html_file.write_text(build_render_html(markdown_text), encoding="utf-8")
+    html_file.write_text(build_render_html(markdown_text, footer_text=footer_text), encoding="utf-8")
 
     try:
         proc = await asyncio.create_subprocess_exec(

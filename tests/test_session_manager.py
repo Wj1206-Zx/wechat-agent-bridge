@@ -167,3 +167,38 @@ async def test_message_arriving_while_running_is_queued_not_dropped() -> None:
 
     assert any("已收到并加入队列" in r for r in replies)
     assert any("image" in r for r in replies)
+
+
+@pytest.mark.asyncio
+async def test_model_command_and_badge_and_typing_indicator() -> None:
+    from wechat_agent_bridge.backends.antigravity import format_antigravity_model_label
+
+    assert format_antigravity_model_label("gemini-helium-high") == "Antigravity · Helium (he) · high"
+    assert format_antigravity_model_label("gemini-4-neon-medium") == "Antigravity · Neon (ne) · medium"
+    assert format_antigravity_model_label("gemini-4-hydrogen-tiered-high") == "Antigravity · Hydrogen (hy) · high"
+    assert format_antigravity_model_label("gemini-4-carbon-high") == "Antigravity · Carbon (ca) · high"
+
+    replies: list[str] = []
+    typing_events: list[bool] = []
+    manager = SessionManager(
+        backends={"mock": MockBackend(normal_delay=0.05)},
+        default_backend="mock",
+        media_merge_delay=0.0,
+        text_merge_delay=0.0,
+    )
+
+    async def capture(text: str) -> None:
+        replies.append(text)
+
+    async def capture_typing(state: bool) -> None:
+        typing_events.append(state)
+
+    await manager.handle_message("u7", "/model he", capture)
+    assert manager.get_session("u7").model_override == "he"
+
+    await manager.handle_message("u7", "你好", capture, on_typing=capture_typing)
+    await manager.wait_for_user("u7")
+
+    assert any("—— Mock · he" in r for r in replies)
+    assert typing_events[0] is True
+    assert typing_events[-1] is False

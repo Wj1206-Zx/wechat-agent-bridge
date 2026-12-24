@@ -237,3 +237,32 @@ async def test_send_image_message_uploads_encrypted_and_dispatches(tmp_path: Pat
 
     assert res == {"ret": 0}
     assert len(captured) == 3
+
+
+@pytest.mark.asyncio
+async def test_get_typing_ticket_cached_and_send_typing() -> None:
+    calls: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        calls.append((request.url.path, body))
+        if request.url.path == "/ilink/bot/getconfig":
+            return httpx.Response(200, json={"ret": 0, "typing_ticket": "ticket_xyz"})
+        if request.url.path == "/ilink/bot/sendtyping":
+            return httpx.Response(200, json={"ret": 0})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = ILinkClient(bot_token="tok", http_client=http_client)
+        await client.send_typing("u1@im.wechat", "ctx_1", typing=True)
+        await client.send_typing("u1@im.wechat", "ctx_1", typing=False)
+
+    assert [c[0] for c in calls] == [
+        "/ilink/bot/getconfig",
+        "/ilink/bot/sendtyping",
+        "/ilink/bot/sendtyping",
+    ]
+    assert calls[1][1]["status"] == 1
+    assert calls[2][1]["status"] == 2
+    assert calls[1][1]["typing_ticket"] == "ticket_xyz"

@@ -40,12 +40,16 @@ class OpenAICompatibleBackend(AgentBackend):
             return f"openai: 未配置 LLM_API_KEY（model={self.model}）"
         return f"openai: ready ({self.model} @ {self.api_base})"
 
+    def describe_model(self, model_override: str | None = None) -> str:
+        return f"API · {model_override or self.model}"
+
     async def run(
         self,
         session_id: str,
         prompt: str,
         history: list[ChatMessage],
         attachments: list[MediaAttachment] | None = None,
+        model_override: str | None = None,
     ) -> str:
         if not self.api_key:
             return (
@@ -74,7 +78,7 @@ class OpenAICompatibleBackend(AgentBackend):
             "Authorization": f"Bearer {self.api_key}",
         }
         payload = {
-            "model": self.model,
+            "model": model_override or self.model,
             "messages": messages,
             "temperature": 0.7,
         }

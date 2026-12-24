@@ -20,12 +20,16 @@ class MockBackend(AgentBackend):
         self.normal_delay = normal_delay
         self.slow_delay = slow_delay
 
+    def describe_model(self, model_override: str | None = None) -> str:
+        return f"Mock · {model_override or 'demo'}"
+
     async def run(
         self,
         session_id: str,
         prompt: str,
         history: list[ChatMessage],
         attachments: list[MediaAttachment] | None = None,
+        model_override: str | None = None,
     ) -> str:
         delay = (
             self.slow_delay

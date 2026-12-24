@@ -11,7 +11,52 @@ from typing import Any
 
 import httpx
 
-from .base import AgentBackend, ChatMessage, MediaAttachment
+from .base import AgentBackend, BackendReply, ChatMessage, MediaAttachment
+
+_MODEL_ALIAS_MAP: dict[str, tuple[str, str]] = {
+    # alias -> (preferred_model_id, fallback_tier)
+    "he": ("gemini-helium", "flash"),
+    "helium": ("gemini-helium", "flash"),
+    "ne": ("gemini-4-neon", "pro"),
+    "neon": ("gemini-4-neon", "pro"),
+    "ca": ("gemini-4-carbon", "pro"),
+    "carbon": ("gemini-4-carbon", "pro"),
+    "hy": ("gemini-4-hydrogen", "flash"),
+    "hydrogen": ("gemini-4-hydrogen", "flash"),
+    "flash": ("flash", "flash"),
+    "flash_lite": ("flash_lite", "flash_lite"),
+    "pro": ("pro", "pro"),
+}
+
+
+def format_antigravity_model_label(raw_model: str) -> str:
+    """Format a raw Antigravity model ID into a clear badge showing he/ne/ca/hy."""
+    m = (raw_model or "").strip()
+    if not m:
+        return "Antigravity"
+    low = m.lower()
+
+    tier = ""
+    for suffix in ("xhigh", "extra_high", "high", "medium", "low"):
+        if suffix in low:
+            tier = "xhigh" if suffix == "extra_high" else suffix
+            break
+
+    family = ""
+    if "helium" in low:
+        family = "Helium (he)"
+    elif "neon" in low:
+        family = "Neon (ne)"
+    elif "carbon" in low:
+        family = "Carbon (ca)"
+    elif "hydrogen" in low:
+        family = "Hydrogen (hy)"
+    elif "argon" in low:
+        family = "Argon (ar)"
+
+    if family:
+        return f"Antigravity · {family}" + (f" · {tier}" if tier else "")
+    return f"Antigravity · {m}"
 
 
 class AntigravityBackend(AgentBackend):
@@ -70,23 +115,62 @@ class AntigravityBackend(AgentBackend):
             "（请在 Antigravity 内启动本服务，或安装 agy CLI）"
         )
 
+    def describe_model(self, model_override: str | None = None) -> str:
+        target = (model_override or self.model or "flash").strip()
+        resolved, _ = self._resolve_model_target(target)
+        return format_antigravity_model_label(resolved)
+
+    @staticmethod
+    def _resolve_model_target(requested: str) -> tuple[str, str]:
+        key = requested.strip().lower()
+        if key in _MODEL_ALIAS_MAP:
+            return _MODEL_ALIAS_MAP[key]
+        return requested.strip(), "flash"
+
     async def run(
         self,
         session_id: str,
         prompt: str,
         history: list[ChatMessage],
         attachments: list[MediaAttachment] | None = None,
+        model_override: str | None = None,
     ) -> str:
+        reply = await self.run_with_meta(
+            session_id=session_id,
+            prompt=prompt,
+            history=history,
+            attachments=attachments,
+            model_override=model_override,
+        )
+        return reply.text
+
+    async def run_with_meta(
+        self,
+        session_id: str,
+        prompt: str,
+        history: list[ChatMessage],
+        attachments: list[MediaAttachment] | None = None,
+        model_override: str | None = None,
+    ) -> BackendReply:
         full_prompt = self._build_context_prompt(prompt, history, attachments or [])
+        target_model = (model_override or self.model or "flash").strip()
         if self._has_desktop_ls():
-            return await self._run_via_desktop_ls(session_id, full_prompt)
+            return await self._run_via_desktop_ls(session_id, full_prompt, target_model)
         binary = self._resolve_binary()
         if binary:
-            return await self._run_via_cli(session_id, binary, prompt, full_prompt)
-        return (
-            "⚠️ 未连接到本地 Antigravity（未检测到 Desktop API 环境变量，也未找到 `agy` CLI）。\n"
-            "• 方式 1：在 Antigravity 内启动本服务（自动继承本地连接）\n"
-            "• 方式 2：发送 `/backend openai` 使用通用大模型 API，或 `/backend mock` 演示模式"
+            text = await self._run_via_cli(session_id, binary, prompt, full_prompt)
+            return BackendReply(
+                text=text,
+                model_label=format_antigravity_model_label(target_model),
+                raw_model=target_model,
+            )
+        return BackendReply(
+            text=(
+                "⚠️ 未连接到本地 Antigravity（未检测到 Desktop API 环境变量，也未找到 `agy` CLI）。\n"
+                "• 方式 1：在 Antigravity 内启动本服务（自动继承本地连接）\n"
+                "• 方式 2：发送 `/backend openai` 使用通用大模型 API，或 `/backend mock` 演示模式"
+            ),
+            model_label="Antigravity",
         )
 
     @staticmethod
@@ -142,35 +226,53 @@ class AntigravityBackend(AgentBackend):
         )
         return "\n".join(context_lines)
 
-    async def _run_via_desktop_ls(self, session_id: str, full_prompt: str) -> str:
+    async def _run_via_desktop_ls(
+        self,
+        session_id: str,
+        full_prompt: str,
+        requested_model: str,
+    ) -> BackendReply:
         base = f"http://{self.ls_address}/product.v1.ConversationService"
         headers = {
             "Content-Type": "application/json",
             "Connect-Protocol-Version": "1",
             "x-antigravity-csrf-token": self.csrf_token,
         }
-        create_body: dict[str, Any] = {
-            "title": f"WeChat [{session_id[:6]}]",
-            "model": self.model,
-            "tags": ["wechat-bridge"],
-            "prompt": [{"text": full_prompt}],
-        }
+        preferred_model, fallback_tier = self._resolve_model_target(requested_model)
         project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "")
-        if project_id:
-            create_body["projectId"] = project_id
+
+        def _make_create_body(model_name: str) -> dict[str, Any]:
+            body: dict[str, Any] = {
+                "title": f"WeChat [{session_id[:6]}]",
+                "model": model_name,
+                "tags": ["wechat-bridge"],
+                "prompt": [{"text": full_prompt}],
+            }
+            if project_id:
+                body["projectId"] = project_id
+            return body
 
         # Bypass any local HTTP proxy when talking to loopback Language Server
         async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
             resp = await client.post(
                 f"{base}/CreateConversation",
                 headers=headers,
-                json=create_body,
+                json=_make_create_body(preferred_model),
             )
+            if resp.status_code >= 400 and preferred_model != fallback_tier:
+                resp = await client.post(
+                    f"{base}/CreateConversation",
+                    headers=headers,
+                    json=_make_create_body(fallback_tier),
+                )
             resp.raise_for_status()
             conv = resp.json().get("conversation") or {}
             conv_id = str(conv.get("id", "")).strip()
             if not conv_id:
-                return "❌ Antigravity Desktop 未返回会话 ID。"
+                return BackendReply(
+                    text="❌ Antigravity Desktop 未返回会话 ID。",
+                    model_label=format_antigravity_model_label(preferred_model),
+                )
 
             elapsed = 0.0
             poll_interval = 1.0
@@ -188,7 +290,10 @@ class AntigravityBackend(AgentBackend):
                 if run_state == "RUN_STATE_IDLE":
                     break
             else:
-                return f"⏱️ Antigravity 任务执行超过 {self.timeout_seconds} 秒，请在桌面端查看会话 {conv_id[:8]}。"
+                return BackendReply(
+                    text=f"⏱️ Antigravity 任务执行超过 {self.timeout_seconds} 秒，请在桌面端查看会话 {conv_id[:8]}。",
+                    model_label=format_antigravity_model_label(preferred_model),
+                )
 
             if self.auto_archive_turns:
                 try:
@@ -203,12 +308,17 @@ class AntigravityBackend(AgentBackend):
                 except Exception:
                     pass
 
-        reply = self._read_last_assistant_reply(conv_id)
-        if reply:
-            return reply
-        return f"✅ Antigravity 已完成任务（会话 {conv_id[:8]}），但未读取到文本输出，请在桌面端查看。"
+        reply_text, actual_model = self._read_last_assistant_reply(conv_id)
+        label = format_antigravity_model_label(actual_model or preferred_model)
+        if reply_text:
+            return BackendReply(text=reply_text, model_label=label, raw_model=actual_model or preferred_model)
+        return BackendReply(
+            text=f"✅ Antigravity 已完成任务（会话 {conv_id[:8]}），但未读取到文本输出，请在桌面端查看。",
+            model_label=label,
+            raw_model=actual_model or preferred_model,
+        )
 
-    def _read_last_assistant_reply(self, conv_id: str) -> str:
+    def _read_last_assistant_reply(self, conv_id: str) -> tuple[str, str]:
         transcript = (
             self.app_data_dir
             / "brain"
@@ -218,8 +328,9 @@ class AntigravityBackend(AgentBackend):
             / "transcript.jsonl"
         )
         if not transcript.exists():
-            return ""
+            return "", ""
         last_content = ""
+        last_model = ""
         try:
             for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
                 line = line.strip()
@@ -229,11 +340,14 @@ class AntigravityBackend(AgentBackend):
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if entry.get("type") == "PLANNER_RESPONSE" and entry.get("content"):
-                    last_content = str(entry["content"]).strip()
+                if entry.get("type") == "PLANNER_RESPONSE":
+                    if entry.get("model"):
+                        last_model = str(entry["model"]).strip()
+                    if entry.get("content"):
+                        last_content = str(entry["content"]).strip()
         except Exception:
-            return ""
-        return last_content
+            return "", ""
+        return last_content, last_model
 
     async def _run_via_cli(
         self,
