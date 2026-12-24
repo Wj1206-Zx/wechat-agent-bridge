@@ -57,6 +57,7 @@ def create_app(
             qr = await service.start_qr_login()
             return {
                 "qrcode": qr.qrcode,
+                "qrcode_img_content": qr.qrcode_img_content,
                 "qr_svg_data_uri": qr.qr_svg_data_uri,
                 "status": service.connection_state,
             }

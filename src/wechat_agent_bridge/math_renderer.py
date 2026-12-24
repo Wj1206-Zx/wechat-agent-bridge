@@ -313,6 +313,7 @@ async def render_markdown_math_to_png(
             browser,
             "--headless=new",
             "--disable-gpu",
+            "--disable-dev-shm-usage",
             "--no-sandbox",
             "--hide-scrollbars",
             "--force-device-scale-factor=2",

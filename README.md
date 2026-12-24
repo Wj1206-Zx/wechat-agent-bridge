@@ -81,6 +81,26 @@ wechat-bridge
 
 ---
 
+## Linux 云服务器 / GCP 永久免费 `e2-micro` 7×24 常驻部署
+
+如果你希望**电脑关机后也能全年 7×24 在线**，推荐部署到 Google Cloud 永久免费层 `e2-micro`（`us-west1` / `us-central1` / `us-east1`，Ubuntu 24.04 LTS，**标准永久磁盘 `pd-standard` <= 30GB**）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Wj1206-Zx/wechat-agent-bridge/main/deploy/linux_setup.sh | bash
+```
+
+脚本会自动完成：创建 2GB Swap（防止 1GB 内存 OOM）、安装依赖与无头 Chrome + 中文字体、安装官方 `agy` CLI、配置并启动 `systemd` 开机自启守护进程。安装完成后按提示执行两步即可上线：
+
+```bash
+# 1. 登录 Antigravity CLI（打开链接授权后粘贴授权码）
+~/.local/bin/agy login --no-browser
+
+# 2. 在 SSH 终端内直接渲染微信登录二维码并扫码绑定（无需开放 8765 端口）
+~/wechat-agent-bridge/.venv/bin/python ~/wechat-agent-bridge/deploy/wechat_qr_login.py
+```
+
+---
+
 ## 聊天指令速查
 
 | 指令 | 作用 |
