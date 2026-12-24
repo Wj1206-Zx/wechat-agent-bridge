@@ -78,4 +78,12 @@ def create_app(
         service.sandbox_messages["local-user"] = []
         return {"ok": True}
 
+    @app.get("/api/rendered/{filename}")
+    async def get_rendered_image(filename: str) -> FileResponse:
+        safe_name = Path(filename).name
+        target = (service.rendered_dir / safe_name).resolve()
+        if not target.is_file() or target.parent != service.rendered_dir:
+            raise HTTPException(status_code=404, detail="Image not found")
+        return FileResponse(target, media_type="image/png")
+
     return app

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -118,6 +119,18 @@ def test_aes128_ecb_decrypt_and_sniff_png() -> None:
     key_b64 = base64.b64encode(raw_key).decode("ascii")
     decrypted = decrypt_aes128_ecb(ciphertext, key_b64)
     assert decrypted == raw_png
+
+    # Also verify 32-char plain hex key (common in WeChat image_item.aeskey)
+    key_hex = raw_key.hex()
+    assert decrypt_aes128_ecb(ciphertext, key_hex) == raw_png
+
+    # Also verify base64(32-char hex) key
+    key_b64_hex = base64.b64encode(key_hex.encode("ascii")).decode("ascii")
+    assert decrypt_aes128_ecb(ciphertext, key_b64_hex) == raw_png
+
+    # Also verify plaintext pass-through (unencrypted CDN response)
+    assert decrypt_aes128_ecb(raw_png, key_hex) == raw_png
+
     ext, mime = sniff_media_format(decrypted)
     assert ext == ".png"
     assert mime == "image/png"
@@ -176,3 +189,51 @@ async def test_parse_voice_image_sticker_and_file_messages() -> None:
     assert batch.messages[1].attachments[0].kind == "image"
     assert batch.messages[1].attachments[1].kind == "sticker"
     assert "大笑" in batch.messages[1].text
+
+
+@pytest.mark.asyncio
+async def test_send_image_message_uploads_encrypted_and_dispatches(tmp_path: Path) -> None:
+    png_file = tmp_path / "formula.png"
+    raw_png = b"\x89PNG\r\n\x1a\n" + b"\x11" * 40
+    png_file.write_bytes(raw_png)
+
+    captured: list[httpx.Request] = []
+    uploaded_aes_hex = ""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal uploaded_aes_hex
+        captured.append(request)
+        if request.url.path == "/ilink/bot/getuploadurl":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body["media_type"] == 1
+            assert body["no_need_thumb"] is True
+            assert body["rawsize"] == len(raw_png)
+            uploaded_aes_hex = body["aeskey"]
+            assert len(uploaded_aes_hex) == 32
+            return httpx.Response(200, json={"upload_param": "up_param_xyz"})
+        if request.url.host == "novac2c.cdn.weixin.qq.com":
+            # Verify CDN received AES-128-ECB encrypted bytes that decrypt back to raw_png
+            decrypted = decrypt_aes128_ecb(request.content, uploaded_aes_hex)
+            assert decrypted == raw_png
+            return httpx.Response(
+                200,
+                headers={"x-encrypted-param": "enc_cdn_ref_999"},
+                content=b"",
+            )
+        if request.url.path == "/ilink/bot/sendmessage":
+            body = json.loads(request.content.decode("utf-8"))
+            item = body["msg"]["item_list"][0]
+            assert item["type"] == 2
+            assert item["image_item"]["media"]["encrypt_query_param"] == "enc_cdn_ref_999"
+            assert item["image_item"]["media"]["encrypt_type"] == 1
+            assert base64.b64decode(item["image_item"]["media"]["aes_key"]).decode("ascii") == uploaded_aes_hex
+            return httpx.Response(200, json={"ret": 0})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = ILinkClient(bot_token="tok", http_client=http_client)
+        res = await client.send_image_message("u_alice@im.wechat", "ctx_1", png_file)
+
+    assert res == {"ret": 0}
+    assert len(captured) == 3

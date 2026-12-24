@@ -381,12 +381,17 @@
       const chatBody = document.getElementById('chatBody');
       if (sb.messages.length !== lastMsgCount) {
         lastMsgCount = sb.messages.length;
-        chatBody.innerHTML = sb.messages.map(m => `
-          <div class="msg-row ${m.role}">
-            <div class="bubble">${escapeHtml(m.text)}</div>
-            <div class="msg-time">${m.time}</div>
-          </div>
-        `).join('');
+        chatBody.innerHTML = sb.messages.map(m => {
+          const imgHtml = m.image_url
+            ? `<a href="${m.image_url}" target="_blank" style="display:block;margin-top:8px;"><img src="${m.image_url}" alt="公式渲染图" style="max-width:100%;border-radius:10px;border:1px solid #e5e7eb;" /></a>`
+            : '';
+          return `
+            <div class="msg-row ${m.role}">
+              <div class="bubble">${escapeHtml(m.text)}${imgHtml}</div>
+              <div class="msg-time">${m.time}</div>
+            </div>
+          `;
+        }).join('');
         chatBody.scrollTop = chatBody.scrollHeight;
       }
 

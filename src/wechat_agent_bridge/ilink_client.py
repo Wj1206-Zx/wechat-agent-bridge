@@ -10,12 +10,17 @@ Endpoints covered:
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
+import math
+import os
 import random
+import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import qrcode
@@ -26,22 +31,91 @@ from qrcode.image.svg import SvgPathImage
 from .backends.base import MediaAttachment
 
 WECHAT_CDN_DOWNLOAD_URL = "https://novac2c.cdn.weixin.qq.com/c2c/download"
+WECHAT_CDN_UPLOAD_URL = "https://novac2c.cdn.weixin.qq.com/c2c/upload"
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
 
-def decrypt_aes128_ecb(ciphertext: bytes, aes_key_b64: str) -> bytes:
-    """Decrypt Tencent CDN media payload using AES-128-ECB + PKCS7 unpadding."""
-    key = base64.b64decode(aes_key_b64)
-    if len(key) not in (16, 24, 32):
-        # Some iLink payloads encode the 16-byte key as 32-char hex inside base64
+def encrypt_aes128_ecb(plaintext: bytes, raw_key: bytes) -> bytes:
+    """Encrypt bytes with AES-128-ECB + PKCS7 padding for Tencent C2C CDN upload."""
+    if len(raw_key) != 16:
+        raise ValueError(f"AES-128 key must be 16 bytes, got {len(raw_key)}")
+    padder = sym_padding.PKCS7(128).padder()
+    padded = padder.update(plaintext) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(raw_key), modes.ECB()).encryptor()
+    return encryptor.update(padded) + encryptor.finalize()
+
+
+def _extract_aes128_candidates(raw_key: str) -> list[bytes]:
+    """Extract candidate 16-byte AES-128 keys from hex, base64, or base64(hex)."""
+    key_str = raw_key.strip()
+    if not key_str:
+        return []
+    candidates: list[bytes] = []
+
+    # 1. Plain 32-char hex string -> 16 bytes (must check BEFORE base64,
+    #    because 32 hex chars are also valid base64 decoding to 24 bytes!)
+    if _HEX32_RE.match(key_str):
+        candidates.append(bytes.fromhex(key_str))
+
+    # 2. Base64-encoded 16-byte raw key OR base64-encoded 32-char hex string
+    try:
+        decoded = base64.b64decode(key_str, validate=False)
+        if len(decoded) == 16 and decoded not in candidates:
+            candidates.append(decoded)
+        elif len(decoded) == 32:
+            try:
+                ascii_str = decoded.decode("ascii")
+                if _HEX32_RE.match(ascii_str):
+                    hex_key = bytes.fromhex(ascii_str)
+                    if hex_key not in candidates:
+                        candidates.append(hex_key)
+            except UnicodeDecodeError:
+                pass
+    except Exception:
+        pass
+
+    # 3. Raw 16-byte UTF-8 key fallback
+    raw_bytes = key_str.encode("utf-8")
+    if len(raw_bytes) == 16 and raw_bytes not in candidates:
+        candidates.append(raw_bytes)
+
+    return candidates
+
+
+def decrypt_aes128_ecb(ciphertext: bytes, aes_key_str: str) -> bytes:
+    """Decrypt Tencent CDN media payload using AES-128-ECB + PKCS7 unpadding.
+
+    If `ciphertext` already starts with known plaintext magic bytes (PNG/JPG/GIF/WEBP/SILK),
+    it is returned as-is without attempting decryption.
+    """
+    _, detected_mime = sniff_media_format(ciphertext)
+    if detected_mime != "application/octet-stream":
+        return ciphertext
+
+    candidates = _extract_aes128_candidates(aes_key_str)
+    if not candidates:
+        raise ValueError("No valid 16-byte AES-128 key could be parsed from aes_key")
+
+    last_err: Exception | None = None
+    first_valid: bytes | None = None
+    for key in candidates:
         try:
-            key = bytes.fromhex(key.decode("ascii"))
+            cipher = Cipher(algorithms.AES(key), modes.ECB())
+            decryptor = cipher.decryptor()
+            padded = decryptor.update(ciphertext) + decryptor.finalize()
+            unpadder = sym_padding.PKCS7(128).unpadder()
+            plain = unpadder.update(padded) + unpadder.finalize()
+            _, mime = sniff_media_format(plain)
+            if mime != "application/octet-stream":
+                return plain
+            if first_valid is None:
+                first_valid = plain
         except Exception as exc:
-            raise ValueError(f"Unsupported AES key length: {len(key)}") from exc
-    cipher = Cipher(algorithms.AES(key), modes.ECB())
-    decryptor = cipher.decryptor()
-    padded = decryptor.update(ciphertext) + decryptor.finalize()
-    unpadder = sym_padding.PKCS7(128).unpadder()
-    return unpadder.update(padded) + unpadder.finalize()
+            last_err = exc
+
+    if first_valid is not None:
+        return first_valid
+    raise ValueError(f"AES-128-ECB decryption failed: {last_err}") from last_err
 
 
 def sniff_media_format(data: bytes, fallback_ext: str = ".bin") -> tuple[str, str]:
@@ -277,6 +351,109 @@ class ILinkClient:
             results.append(resp.json())
         return results
 
+    async def send_image_message(
+        self,
+        to_user_id: str,
+        context_token: str,
+        image_path: Path,
+    ) -> dict[str, Any]:
+        """Upload a local image via Tencent C2C CDN (AES-128-ECB) and send to WeChat."""
+        raw_bytes = image_path.read_bytes()
+        raw_size = len(raw_bytes)
+        raw_md5 = hashlib.md5(raw_bytes).hexdigest()
+        raw_key = os.urandom(16)
+        aes_key_hex = raw_key.hex()
+        encrypted_bytes = encrypt_aes128_ecb(raw_bytes, raw_key)
+        padded_size = len(encrypted_bytes)
+        filekey = os.urandom(16).hex()
+
+        # 1. Request CDN pre-signed upload params
+        upload_req = {
+            "filekey": filekey,
+            "media_type": 1,  # 1 = image
+            "to_user_id": to_user_id,
+            "rawsize": raw_size,
+            "rawfilemd5": raw_md5,
+            "filesize": padded_size,
+            "no_need_thumb": True,
+            "aeskey": aes_key_hex,
+            "base_info": {"channel_version": self.channel_version},
+        }
+        up_resp = await self._client.post(
+            f"{self.base_url}/ilink/bot/getuploadurl",
+            json=upload_req,
+            headers=self.build_headers(require_auth=True),
+            timeout=20.0,
+        )
+        up_resp.raise_for_status()
+        up_data = up_resp.json()
+
+        upload_full_url = str(up_data.get("upload_full_url") or "").strip()
+        upload_param = str(up_data.get("upload_param") or "").strip()
+        if upload_full_url:
+            cdn_url = upload_full_url
+        elif upload_param:
+            cdn_url = (
+                f"{WECHAT_CDN_UPLOAD_URL}"
+                f"?encrypted_query_param={quote(upload_param, safe='')}"
+                f"&filekey={quote(filekey, safe='')}"
+            )
+        else:
+            raise RuntimeError(f"getuploadurl did not return upload URL/param: {up_data}")
+
+        # 2. Upload AES-128-ECB encrypted image bytes to Tencent CDN
+        cdn_resp = await self._client.post(
+            cdn_url,
+            content=encrypted_bytes,
+            headers={"Content-Type": "application/octet-stream"},
+            timeout=45.0,
+        )
+        cdn_resp.raise_for_status()
+        encrypted_param = (
+            cdn_resp.headers.get("x-encrypted-param")
+            or cdn_resp.headers.get("X-Encrypted-Param")
+            or ""
+        ).strip()
+        if not encrypted_param:
+            raise RuntimeError(
+                f"CDN upload succeeded (HTTP {cdn_resp.status_code}) but missing x-encrypted-param header"
+            )
+
+        # 3. Dispatch image_item message referencing the uploaded CDN object
+        aes_key_b64 = base64.b64encode(aes_key_hex.encode("ascii")).decode("ascii")
+        send_payload = {
+            "msg": {
+                "from_user_id": "",
+                "to_user_id": to_user_id,
+                "client_id": str(uuid.uuid4()),
+                "message_type": 2,
+                "message_state": 2,
+                "context_token": context_token,
+                "item_list": [
+                    {
+                        "type": 2,
+                        "image_item": {
+                            "media": {
+                                "encrypt_query_param": encrypted_param,
+                                "aes_key": aes_key_b64,
+                                "encrypt_type": 1,
+                            },
+                            "mid_size": padded_size,
+                        },
+                    }
+                ],
+            },
+            "base_info": {"channel_version": self.channel_version},
+        }
+        send_resp = await self._client.post(
+            f"{self.base_url}/ilink/bot/sendmessage",
+            json=send_payload,
+            headers=self.build_headers(require_auth=True),
+            timeout=20.0,
+        )
+        send_resp.raise_for_status()
+        return send_resp.json()
+
     async def download_media_attachment(
         self,
         attachment: MediaAttachment,
@@ -344,12 +521,19 @@ class ILinkClient:
                 elif elem_type == 2 and isinstance(elem.get("image_item"), dict):
                     img = elem["image_item"]
                     media = img.get("media") if isinstance(img.get("media"), dict) else {}
+                    aes_key = str(
+                        img.get("aeskey")
+                        or img.get("aes_key")
+                        or media.get("aes_key")
+                        or media.get("aeskey")
+                        or ""
+                    )
                     attachments.append(
                         MediaAttachment(
                             kind="image",
                             mime_type="image/jpeg",
                             encrypt_query_param=str(media.get("encrypt_query_param", "")),
-                            aes_key=str(media.get("aes_key", "")),
+                            aes_key=aes_key,
                             cdn_url=str(img.get("url") or media.get("url") or ""),
                         )
                     )

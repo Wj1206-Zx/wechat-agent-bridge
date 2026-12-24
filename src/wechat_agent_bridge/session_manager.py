@@ -1,15 +1,22 @@
-"""Session management, slash-command routing, allowlist checks, and task cancellation."""
+"""Session management, slash-command routing, allowlist checks, debounce-merge, and queuing."""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Awaitable, Callable
 
 from .backends.base import AgentBackend, ChatMessage, MediaAttachment
+from .formatter import format_for_wechat
+from .math_renderer import has_complex_math, render_markdown_math_to_png
+
+logger = logging.getLogger(__name__)
 
 ReplyCallback = Callable[[str], Awaitable[None]]
+ImageReplyCallback = Callable[[Path, str], Awaitable[None]]
 
 
 @dataclass
@@ -21,21 +28,64 @@ class UserSession:
     active_task: asyncio.Task[None] | None = None
     active_prompt: str = ""
 
+    # Short debounce buffer so rapid "image + text" or "text + delayed image" merge cleanly
+    pending_attachments: list[MediaAttachment] = field(default_factory=list)
+    pending_texts: list[str] = field(default_factory=list)
+    pending_timer: asyncio.Task[None] | None = None
+    pending_reply: ReplyCallback | None = None
+    pending_reply_image: ImageReplyCallback | None = None
+
+    # Queue for messages that arrive while a task is already running (never drop images/text)
+    queued_attachments: list[MediaAttachment] = field(default_factory=list)
+    queued_texts: list[str] = field(default_factory=list)
+    queued_reply: ReplyCallback | None = None
+    queued_reply_image: ImageReplyCallback | None = None
+
+    def clear_buffers(self) -> None:
+        if self.pending_timer and not self.pending_timer.done():
+            self.pending_timer.cancel()
+        self.pending_timer = None
+        self.pending_attachments.clear()
+        self.pending_texts.clear()
+        self.pending_reply = None
+        self.pending_reply_image = None
+        self.queued_attachments.clear()
+        self.queued_texts.clear()
+        self.queued_reply = None
+        self.queued_reply_image = None
+
     def reset(self) -> str:
+        self.clear_buffers()
         self.session_id = uuid.uuid4().hex[:8]
         self.history.clear()
         return self.session_id
 
 
+_MEDIA_PLACEHOLDER_PREFIXES = (
+    "[用户发送了一张微信图片]",
+    "[用户发送了一个微信表情包]",
+    "[微信表情包：",
+    "[用户发送了文件：",
+    "[用户发送了媒体消息]",
+)
+
+
+def _is_media_only_text(text: str) -> bool:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return True
+    return all(any(ln.startswith(p) for p in _MEDIA_PLACEHOLDER_PREFIXES) for ln in lines)
+
+
 class SessionManager:
     """Routes incoming IM messages to slash commands or active AI backends.
 
-    Supported slash commands (matching WeChat IM UX):
-    - `/new`                Reset conversation context and start a fresh session
-    - `/stop`               Cancel the currently running AI task for this user
-    - `/status`             Inspect active session ID, backend, turn count, and task state
-    - `/backend <name>`     Switch backend (`antigravity`, `openai`, `mock`)
-    - `/help`               Show quick command reference
+    Key UX behaviors:
+    - Bidirectional debounce merge: merges rapid `image + text` AND `text + delayed image`
+      into a single AI turn so WeChat CDN upload delay never splits them.
+    - Non-dropping queue: messages arriving while a turn is running are queued and run
+      automatically right after the current turn finishes.
+    - Slash commands execute immediately (`/new`, `/stop`, `/status`, `/backend`, `/help`).
     """
 
     def __init__(
@@ -43,12 +93,20 @@ class SessionManager:
         backends: dict[str, AgentBackend],
         default_backend: str = "mock",
         allowlist_provider: Callable[[], set[str]] | None = None,
+        media_merge_delay: float = 4.0,
+        text_merge_delay: float = 2.0,
+        render_math_dir: Path | None = None,
+        math_image_enabled: bool = True,
     ) -> None:
         if default_backend not in backends:
             raise ValueError(f"Unknown default backend: {default_backend}")
         self.backends = backends
         self.default_backend = default_backend
         self._allowlist_provider = allowlist_provider
+        self.media_merge_delay = media_merge_delay
+        self.text_merge_delay = text_merge_delay
+        self.render_math_dir = render_math_dir
+        self.math_image_enabled = math_image_enabled
         self._sessions: dict[str, UserSession] = {}
 
     def get_session(self, user_id: str) -> UserSession:
@@ -75,13 +133,9 @@ class SessionManager:
         text: str,
         reply: ReplyCallback,
         attachments: list[MediaAttachment] | None = None,
+        reply_image: ImageReplyCallback | None = None,
     ) -> None:
-        """Process a single incoming message.
-
-        Slash commands execute immediately (even while a task is running so
-        `/stop` can cancel an in-flight task). Regular prompts run in a
-        per-user background `asyncio.Task` and deliver results via `reply`.
-        """
+        """Process a single incoming message."""
         if not self.is_allowed(user_id):
             await reply("⛔ 当前账号未在白名单中，已拒绝触发本地 Agent 任务。")
             return
@@ -97,27 +151,111 @@ class SessionManager:
             await self._handle_command(session, cleaned, reply)
             return
 
+        # If a task is currently running, queue incoming messages instead of dropping them!
         if session.active_task and not session.active_task.done():
-            await reply(
-                "⏳ 上一个任务仍在执行中，请等待完成，或发送 `/stop` 停止当前任务后再提问。"
+            first_queued = not session.queued_texts and not session.queued_attachments
+            if cleaned:
+                session.queued_texts.append(cleaned)
+            if media_list:
+                session.queued_attachments.extend(media_list)
+            session.queued_reply = reply
+            session.queued_reply_image = reply_image
+            if first_queued:
+                await reply("📥 已收到并加入队列，上一轮完成后将自动处理（发送 `/stop` 可立即中断当前任务）。")
+            return
+
+        # Bidirectional debounce buffer:
+        # - Pure media waits `media_merge_delay` (e.g. 4s) for follow-up text
+        # - Text waits `text_merge_delay` (e.g. 2s) in case an image finishes uploading right after
+        is_media_only = bool(media_list) and _is_media_only_text(cleaned)
+        delay = self.media_merge_delay if is_media_only else self.text_merge_delay
+
+        if delay > 0:
+            if cleaned:
+                session.pending_texts.append(cleaned)
+            if media_list:
+                session.pending_attachments.extend(media_list)
+            session.pending_reply = reply
+            session.pending_reply_image = reply_image
+
+            # If we now have BOTH real text and media buffered, flush immediately!
+            has_real_text = any(not _is_media_only_text(t) for t in session.pending_texts)
+            has_media = bool(session.pending_attachments)
+            if has_real_text and has_media:
+                await self._flush_pending_now(session)
+                return
+
+            if session.pending_timer and not session.pending_timer.done():
+                session.pending_timer.cancel()
+            session.pending_timer = asyncio.create_task(
+                self._flush_pending_after_delay(session, delay),
+                name=f"debounce-{user_id}",
             )
             return
 
-        session.active_prompt = cleaned or "[媒体消息]"
+        self._launch_turn(session, cleaned, media_list, reply, reply_image)
+
+    async def wait_for_user(self, user_id: str) -> None:
+        """Await pending debounce timers, active tasks, and queued follow-ups (for tests/CLI)."""
+        session = self._sessions.get(user_id)
+        if not session:
+            return
+        while True:
+            timer = session.pending_timer
+            if timer and not timer.done():
+                try:
+                    await timer
+                except asyncio.CancelledError:
+                    pass
+            task = session.active_task
+            if task and not task.done():
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                continue
+            if not (session.pending_timer and not session.pending_timer.done()):
+                break
+
+    def _launch_turn(
+        self,
+        session: UserSession,
+        prompt: str,
+        media_list: list[MediaAttachment],
+        reply: ReplyCallback,
+        reply_image: ImageReplyCallback | None = None,
+    ) -> None:
+        session.active_prompt = prompt or "[媒体消息]"
         task = asyncio.create_task(
-            self._run_agent_turn(session, cleaned, media_list, reply),
-            name=f"agent-turn-{user_id}-{session.session_id}",
+            self._run_agent_turn(session, prompt, media_list, reply, reply_image),
+            name=f"agent-turn-{session.user_id}-{session.session_id}",
         )
         session.active_task = task
 
-    async def wait_for_user(self, user_id: str) -> None:
-        """Await any currently running task for `user_id` (useful for tests/CLI)."""
-        session = self._sessions.get(user_id)
-        if session and session.active_task:
-            try:
-                await session.active_task
-            except asyncio.CancelledError:
-                pass
+    async def _flush_pending_now(self, session: UserSession) -> None:
+        if session.pending_timer and not session.pending_timer.done():
+            session.pending_timer.cancel()
+        session.pending_timer = None
+        if (not session.pending_texts and not session.pending_attachments) or session.pending_reply is None:
+            return
+        if session.active_task and not session.active_task.done():
+            return
+        media_list = list(session.pending_attachments)
+        prompt = "\n".join(session.pending_texts).strip() or "[用户发送了媒体消息]"
+        reply = session.pending_reply
+        reply_image = session.pending_reply_image
+        session.pending_attachments.clear()
+        session.pending_texts.clear()
+        session.pending_reply = None
+        session.pending_reply_image = None
+        self._launch_turn(session, prompt, media_list, reply, reply_image)
+
+    async def _flush_pending_after_delay(self, session: UserSession, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        await self._flush_pending_now(session)
 
     async def _handle_command(
         self,
@@ -129,6 +267,7 @@ class SessionManager:
         cmd = parts[0].lower()
 
         if cmd == "/new":
+            session.clear_buffers()
             if session.active_task and not session.active_task.done():
                 session.active_task.cancel()
                 try:
@@ -143,13 +282,22 @@ class SessionManager:
             return
 
         if cmd == "/stop":
+            had_buffered = bool(
+                session.pending_texts
+                or session.pending_attachments
+                or session.queued_texts
+                or session.queued_attachments
+            )
+            session.clear_buffers()
             if session.active_task and not session.active_task.done():
                 session.active_task.cancel()
                 try:
                     await session.active_task
                 except asyncio.CancelledError:
                     pass
-                await reply("🛑 已停止当前正在执行的任务。")
+                await reply("🛑 已停止当前正在执行的任务（排队消息也已清空）。")
+            elif had_buffered:
+                await reply("🛑 已清空等待处理的缓存消息。")
             else:
                 await reply("ℹ️ 当前没有正在执行的任务。")
             return
@@ -178,11 +326,13 @@ class SessionManager:
             running = bool(session.active_task and not session.active_task.done())
             state = f"执行中（{session.active_prompt[:20]}...）" if running else "空闲"
             turns = len(session.history) // 2
+            queued = len(session.queued_texts) + len(session.queued_attachments)
             await reply(
                 f"📊 会话状态\n"
                 f"• 会话 ID：`{session.session_id}`\n"
                 f"• 当前引擎：`{session.backend_name}`\n"
                 f"• 已完成轮次：{turns}\n"
+                f"• 队列待处理：{queued}\n"
                 f"• 任务状态：{state}"
             )
             return
@@ -190,7 +340,7 @@ class SessionManager:
         if cmd == "/help":
             await reply(
                 "📖 微信 IM × AI Agent 指令说明\n"
-                "• 直接发消息：向 AI 提问或交办任务（自动保持多轮上下文）\n"
+                "• 直接发消息 / 图片 / 语音：自动合并连发内容并保持多轮上下文\n"
                 "• `/new`：新建会话并清空历史上下文\n"
                 "• `/stop`：立即停止当前正在执行的任务\n"
                 "• `/backend <name>`：切换 AI 引擎（antigravity / openai / mock）\n"
@@ -206,6 +356,7 @@ class SessionManager:
         prompt: str,
         attachments: list[MediaAttachment],
         reply: ReplyCallback,
+        reply_image: ImageReplyCallback | None = None,
     ) -> None:
         backend = self.backends[session.backend_name]
         try:
@@ -219,9 +370,23 @@ class SessionManager:
                 ChatMessage(role="user", content=prompt, attachments=attachments)
             )
             session.history.append(ChatMessage(role="assistant", content=answer))
-            await reply(answer)
+
+            # Smart math image rendering: when reply has complex formulas, render a crisp PNG
+            if (
+                self.math_image_enabled
+                and self.render_math_dir is not None
+                and reply_image is not None
+                and has_complex_math(answer)
+            ):
+                try:
+                    png_path = await render_markdown_math_to_png(answer, self.render_math_dir)
+                    await reply_image(png_path, answer)
+                    return
+                except Exception as exc:
+                    logger.warning("Math image render/send failed, falling back to text: %s", exc)
+
+            await reply(format_for_wechat(answer))
         except asyncio.CancelledError:
-            # Cancellation feedback is sent by `/stop` or `/new`
             raise
         except Exception as exc:
             await reply(f"❌ 执行任务时发生错误：{exc}")
@@ -229,3 +394,15 @@ class SessionManager:
             session.active_prompt = ""
             if session.active_task is asyncio.current_task():
                 session.active_task = None
+
+            # Automatically drain queued messages that arrived during execution
+            if (session.queued_texts or session.queued_attachments) and session.queued_reply is not None:
+                next_prompt = "\n".join(session.queued_texts).strip() or "[用户发送了媒体消息]"
+                next_media = list(session.queued_attachments)
+                next_reply = session.queued_reply
+                next_reply_image = session.queued_reply_image
+                session.queued_texts.clear()
+                session.queued_attachments.clear()
+                session.queued_reply = None
+                session.queued_reply_image = None
+                self._launch_turn(session, next_prompt, next_media, next_reply, next_reply_image)

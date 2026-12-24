@@ -97,25 +97,49 @@ class AntigravityBackend(AgentBackend):
     ) -> str:
         context_lines: list[str] = []
         recent = history[-8:]
+        historical_media: list[MediaAttachment] = []
         if recent:
             context_lines.append("【本微信会话历史上下文（请延续此会话，不要重复自我介绍）】")
             for msg in recent:
                 speaker = "用户" if msg.role == "user" else "助手"
-                context_lines.append(f"{speaker}: {msg.content}")
+                att_note = ""
+                if msg.attachments:
+                    paths = [a.local_path for a in msg.attachments if a.local_path]
+                    if paths:
+                        att_note = f" (附带本地文件: {', '.join(paths)})"
+                    historical_media.extend(msg.attachments)
+                context_lines.append(f"{speaker}: {msg.content}{att_note}")
             context_lines.append("【当前新消息】")
         context_lines.append(prompt)
 
+        # Include current attachments plus any recent historical media so follow-ups like
+        # "上面照片里那个题咋做" can still read the image directly!
+        all_media: list[MediaAttachment] = []
+        seen_paths: set[str] = set()
+        for att in [*attachments, *historical_media[-3:]]:
+            key = att.local_path or att.transcript
+            if key and key not in seen_paths:
+                seen_paths.add(key)
+                all_media.append(att)
+
         media_notes: list[str] = []
-        for att in attachments:
+        for att in all_media:
             if att.local_path:
                 media_notes.append(
-                    f"- [{att.kind}] 本地文件已保存至 `{att.local_path}`（你可以直接读取/查看该文件）"
+                    f"- [{att.kind}] 本地文件绝对路径：`{att.local_path}`"
                 )
             elif att.transcript:
                 media_notes.append(f"- [{att.kind}] 内容：{att.transcript}")
         if media_notes:
-            context_lines.append("【附带的微信媒体文件】")
+            context_lines.append(
+                "【附带的微信媒体文件（重要：请务必先调用 read_file 工具直接读取上述绝对路径的图片/文件内容，看清画面或题目后再作答）】"
+            )
             context_lines.extend(media_notes)
+        context_lines.append(
+            "【微信回复格式要求】日常文字对话请保持简洁清晰；"
+            "如果回复涉及数学、信号与系统、微积分、矩阵等复杂公式推导，请直接使用标准 Markdown 与 LaTeX 语法（行内 $...$、块级 $$...$$），"
+            "系统会自动将整篇解答渲染为高清公式图片发送到微信。"
+        )
         return "\n".join(context_lines)
 
     async def _run_via_desktop_ls(self, session_id: str, full_prompt: str) -> str:

@@ -41,8 +41,9 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "gpt-4o-mini"
     llm_system_prompt: str = (
-        "你是一个运行在微信私聊中的 AI 助手。请用简洁清晰的中文回复，"
-        "合理分段，避免过于复杂的表格。"
+        "你是一个运行在微信私聊中的 AI 助手。日常对话请用简洁清晰的中文回复；"
+        "遇到数学、信号与系统、微积分、算法等公式推导时，请放心使用标准 Markdown 与 LaTeX（$...$ 和 $$...$$），"
+        "系统会自动将整篇解答渲染成高清公式图片发给微信用户。"
     )
 
     # WeChat iLink Bot protocol
@@ -51,6 +52,7 @@ class Settings(BaseSettings):
     ilink_poll_timeout_seconds: int = 40
     allow_from: str = ""
     credentials_file: str = "data/credentials.json"
+    math_image_enabled: bool = True
 
     def allowed_users(self, bound_user_id: str | None = None) -> set[str]:
         """Return the set of allowed WeChat user IDs.

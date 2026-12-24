@@ -42,6 +42,7 @@ class BridgeService:
         self.project_root = project_root or Path.cwd()
         self.credentials_path = (self.project_root / settings.credentials_file).resolve()
         self.media_dir = (self.project_root / settings.media_dir).resolve()
+        self.rendered_dir = (self.media_dir / "rendered").resolve()
 
         self.credentials: BotCredentials | None = load_credentials(self.credentials_path)
         self.ilink = ILinkClient(
@@ -71,6 +72,8 @@ class BridgeService:
             backends=self.backends,
             default_backend=settings.default_backend,
             allowlist_provider=self._current_allowlist,
+            render_math_dir=self.rendered_dir,
+            math_image_enabled=settings.math_image_enabled,
         )
 
         self.connection_state: str = "disconnected"  # disconnected | qr_waiting | scanned | connected | error
@@ -238,11 +241,26 @@ class BridgeService:
                             text=reply_text,
                         )
 
+                    async def _reply_image(
+                        png_path: Path,
+                        _raw_text: str,
+                        *,
+                        uid: str = msg.from_user_id,
+                        ctx: str = msg.context_token,
+                    ) -> None:
+                        self._record_event("out", uid, f"[已发送高清公式图] {png_path.name}")
+                        await self.ilink.send_image_message(
+                            to_user_id=uid,
+                            context_token=ctx,
+                            image_path=png_path,
+                        )
+
                     await self.session_manager.handle_message(
                         user_id=msg.from_user_id,
                         text=msg.text,
                         reply=_reply,
                         attachments=downloaded_attachments,
+                        reply_image=_reply_image,
                     )
             except asyncio.CancelledError:
                 raise
@@ -282,6 +300,18 @@ class BridgeService:
             history.append({"role": "assistant", "text": reply_text, "time": ts})
             self._record_event("out", f"sandbox:{user_id}", reply_text)
 
+        async def _sandbox_reply_image(png_path: Path, _raw_text: str) -> None:
+            ts = datetime.now().strftime("%H:%M:%S")
+            history.append(
+                {
+                    "role": "assistant",
+                    "text": "📐 已生成高清公式排版图（点击可查看大图）：",
+                    "image_url": f"/api/rendered/{png_path.name}",
+                    "time": ts,
+                }
+            )
+            self._record_event("out", f"sandbox:{user_id}", f"[高清公式图] {png_path.name}")
+
         # Sandbox bypasses WeChat user allowlist so local demo always works
         orig_provider = self.session_manager._allowlist_provider
         self.session_manager._allowlist_provider = None
@@ -290,6 +320,7 @@ class BridgeService:
                 user_id=f"sandbox:{user_id}",
                 text=text,
                 reply=_sandbox_reply,
+                reply_image=_sandbox_reply_image,
             )
         finally:
             self.session_manager._allowlist_provider = orig_provider
