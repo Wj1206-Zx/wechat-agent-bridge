@@ -16,7 +16,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 ASSETS_DIR = Path(__file__).parent / "assets"
 KATEX_DIR = ASSETS_DIR / "katex"
@@ -279,6 +279,149 @@ def _crop_bottom_canvas(png_path: Path, bottom_padding: int = 44) -> None:
             cropped.save(png_path, format="PNG", optimize=True)
 
 
+def _find_safe_cut_y(
+    rgb: Image.Image,
+    y_start: int,
+    max_page_height: int,
+) -> int:
+    """Find a clean horizontal cut row near `y_start + max_page_height` without slicing text or formulas."""
+    width, height = rgb.size
+    target = min(height, y_start + max_page_height)
+    if target >= height:
+        return height
+
+    pixels = rgb.load()
+    x_left = max(0, int(width * 0.12))
+    x_right = min(width, int(width * 0.88))
+    x_step = 3
+
+    def _classify_row(y: int) -> tuple[bool, bool, int]:
+        pure_white = True
+        ink_pixels = 0
+        for x in range(x_left, x_right, x_step):
+            r, g, b = pixels[x, y]
+            if r < 252 or g < 252 or b < 252:
+                pure_white = False
+            if min(r, g, b) < 230 or (max(r, g, b) - min(r, g, b)) > 16:
+                ink_pixels += 1
+        return pure_white, (ink_pixels == 0), ink_pixels
+
+    # Priority 1: nearest pure-white card gap (>= 10px tall, safely outside text/boxes/formulas)
+    min_y_p1 = min(target - 1, y_start + int(max_page_height * 0.45))
+    white_run = 0
+    for y in range(target, min_y_p1 - 1, -1):
+        is_white, _, _ = _classify_row(y)
+        if is_white:
+            white_run += 1
+        else:
+            if white_run >= 10:
+                return y + 1 + white_run // 2
+            white_run = 0
+    if white_run >= 10:
+        return min_y_p1 + white_run // 2
+
+    # Priority 2: nearest ink-free row band (>= 8px tall, e.g. inside a very tall shaded block)
+    min_y_p2 = min(target - 1, y_start + int(max_page_height * 0.55))
+    clear_run = 0
+    best_y = target
+    best_ink = 10**9
+    for y in range(target, min_y_p2 - 1, -1):
+        _, is_clear, ink = _classify_row(y)
+        if ink < best_ink:
+            best_ink = ink
+            best_y = y
+        if is_clear:
+            clear_run += 1
+        else:
+            if clear_run >= 8:
+                return y + 1 + clear_run // 2
+            clear_run = 0
+    if clear_run >= 8:
+        return min_y_p2 + clear_run // 2
+
+    return best_y
+
+
+def _draw_page_dots(canvas: Image.Image, page_idx: int, total_pages: int) -> None:
+    """Draw minimalist WeChat-green pagination pill dots centered at bottom of a split page."""
+    if total_pages <= 1:
+        return
+    draw = ImageDraw.Draw(canvas)
+    width, height = canvas.size
+    dot_h = 10
+    active_w = 28
+    inactive_w = 10
+    gap = 10
+    total_w = active_w + (total_pages - 1) * inactive_w + (total_pages - 1) * gap
+    x = (width - total_w) // 2
+    y = height - 26
+    for idx in range(total_pages):
+        w = active_w if idx == page_idx else inactive_w
+        color = (7, 193, 96) if idx == page_idx else (203, 213, 225)
+        draw.rounded_rectangle([x, y, x + w, y + dot_h], radius=dot_h // 2, fill=color)
+        x += w + gap
+
+
+def split_tall_png_into_pages(
+    png_path: Path,
+    *,
+    max_page_height: int = 2400,
+    tail_tolerance: int = 260,
+) -> list[Path]:
+    """Split a tall rendered math card PNG into crisp, WeChat-friendly pages without cutting text."""
+    if max_page_height <= 0:
+        return [png_path]
+
+    with Image.open(png_path) as raw_img:
+        rgb = raw_img.convert("RGB")
+        width, height = rgb.size
+        if height <= max_page_height + tail_tolerance:
+            return [png_path]
+
+        cuts: list[tuple[int, int]] = []
+        y = 0
+        while y < height:
+            if height - y <= max_page_height + tail_tolerance:
+                cuts.append((y, height))
+                break
+            cut_y = _find_safe_cut_y(rgb, y, max_page_height)
+            if cut_y <= y + 100:
+                cut_y = min(height, y + max_page_height)
+            cuts.append((y, cut_y))
+            y = cut_y
+
+        if len(cuts) <= 1:
+            return [png_path]
+
+        total = len(cuts)
+        page_paths: list[Path] = []
+        stem = png_path.stem
+        parent = png_path.parent
+
+        for idx, (y0, y1) in enumerate(cuts):
+            crop = rgb.crop((0, y0, width, y1))
+            top_pad = 36 if idx > 0 else 0
+            # Always reserve clean bottom padding for pagination pill dots
+            bottom_pad = 48 if idx < total - 1 else 30
+            page_h = top_pad + crop.height + bottom_pad
+            canvas = Image.new("RGB", (width, page_h), CANVAS_BG_RGB)
+            canvas.paste(crop, (0, top_pad))
+            draw = ImageDraw.Draw(canvas)
+            if idx > 0:
+                draw.line([(48, top_pad), (width - 48, top_pad)], fill=(229, 231, 235), width=2)
+            if idx < total - 1:
+                y_bot = top_pad + crop.height
+                draw.line([(48, y_bot), (width - 48, y_bot)], fill=(229, 231, 235), width=2)
+            _draw_page_dots(canvas, idx, total)
+
+            page_path = (parent / f"{stem}_p{idx + 1}.png").resolve()
+            canvas.save(page_path, format="PNG", optimize=True)
+            page_paths.append(page_path)
+
+    png_path.unlink(missing_ok=True)
+    return page_paths
+
+
 async def render_markdown_math_to_png(
     markdown_text: str,
     output_dir: Path,
@@ -333,3 +476,27 @@ async def render_markdown_math_to_png(
 
     await asyncio.to_thread(_crop_bottom_canvas, out_png)
     return out_png
+
+
+async def render_markdown_math_to_pages(
+    markdown_text: str,
+    output_dir: Path,
+    *,
+    width: int = 820,
+    max_height: int = 6400,
+    max_page_height: int = 2400,
+    footer_text: str = "WeChat Agent Bridge · 高清公式排版",
+) -> list[Path]:
+    """Render Markdown + LaTeX into one or more crisp paginated Retina PNG images."""
+    png_path = await render_markdown_math_to_png(
+        markdown_text,
+        output_dir,
+        width=width,
+        max_height=max_height,
+        footer_text=footer_text,
+    )
+    return await asyncio.to_thread(
+        split_tall_png_into_pages,
+        png_path,
+        max_page_height=max_page_height,
+    )

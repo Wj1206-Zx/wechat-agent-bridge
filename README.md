@@ -28,7 +28,8 @@ flowchart LR
   * `antigravity`：自动直连本机 **Antigravity Desktop**（无需单独装 `agy` CLI，支持多轮上下文衔接 + 临时单轮会话自动归档防刷屏），也支持 `agy` CLI（`--conversation` 复用会话、`--model` 实时切换模型、`--output-format json`）且 `/stop` 时立即终止子进程。
   * `openai`：支持 OpenAI、Gemini OpenAI 兼容端点、DeepSeek、通义千问等所有 `/chat/completions` 接口，并自动将解密后的微信图片/表情包以多模态 `image_url` 发给视觉模型。
   * `mock`：内置零配置演示模式，输入包含「慢」的文本可模拟长任务并实测 `/stop` 中断。
-* **智能高清公式发图**：日常聊天直发简洁文字；当回复包含积分、分式、矩阵、上下标等复杂 LaTeX 公式时，自动使用离线 KaTeX + 本地无头浏览器渲染成 **2x Retina 高清排版长图**，并通过腾讯 CDN AES-128-ECB 加密上传直接发回微信图片（发图异常时自动降级为 Unicode 纯文本兜底）。
+* **智能高清公式发图与超长分页**：日常聊天直发简洁文字；当回复包含积分、分式、矩阵、上下标等复杂 LaTeX 公式时，自动使用离线 KaTeX + 本地无头浏览器渲染成 **2x Retina 高清排版长图**，超长解答会按纯白段落间隙**自动分页切割**（绝不截断文字或公式，并带微信绿分页圆点指示），逐页通过腾讯 CDN 加密发回微信，彻底避免微信压糊超高竖图。
+* **会话持久化与长任务进度播报**：每个微信用户的模型偏好（`/model`）、引擎选择、历史上下文及 CLI 会话 ID 自动原子持久化到 `data/sessions.json`，服务重启不失忆；iLink 层自动按 `message_id` 幂等去重；长耗时任务超过 18 秒后自动播报当前工具阶段（如联网搜索、读图、跑命令），也可随时发 `/progress` 查看。
 * **双向防抖与排队**：连发「图片 + 文字」或「文字 + 晚到图片」自动合并为同一轮，执行中到达的新消息自动排队绝不丢弃。* **安全白名单**：默认仅放行扫码绑定的本人微信账号（或 `.env` 中 `ALLOW_FROM` 指定的用户），防止陌生人触发本机 Agent。
 * **本地 Web 控制台**：内置本地 SVG 二维码渲染（零外部 CDN 依赖）、连接状态监控、实时消息日志和仿真微信聊天气泡测试区。
 
@@ -108,6 +109,7 @@ curl -fsSL https://raw.githubusercontent.com/Wj1206-Zx/wechat-agent-bridge/main/
 | 直接发消息 | 向当前引擎提问或交办任务（自动维护多轮上下文） |
 | `/new` | 立即终止当前任务（如有）并开启全新会话 |
 | `/stop` | 立即停止正在执行的 AI 任务 |
+| `/progress` | 查看当前正在执行的长任务的耗时与实时工具阶段 |
 | `/model <name>` | 实时切换模型（支持 `he` / `he low` / `ne medium` / `ca` / `hy` / `opus` / `sonnet` / `pro` / `flash` / `default`，回复与公式图底部会标注实际模型） |
 | `/backend <name>` | 切换当前会话引擎（`antigravity` / `openai` / `mock`） |
 | `/status` | 查看会话 ID、当前引擎、轮次与任务状态 |

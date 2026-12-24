@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from .base import AgentBackend, BackendReply, ChatMessage, MediaAttachment
+from .base import AgentBackend, BackendReply, ChatMessage, MediaAttachment, ProgressCallback
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +108,40 @@ def format_antigravity_model_label(raw_model: str) -> str:
     return f"Antigravity · {m}"
 
 
+def describe_tool_progress(tool_name: str, args: dict[str, Any] | None = None) -> str:
+    """Translate an Antigravity tool call into a concise, user-friendly Chinese progress label."""
+    name = (tool_name or "").strip().lower()
+    raw_args = args or {}
+
+    if name == "search_web":
+        q = str(raw_args.get("query") or "").strip().strip('"').strip("'")
+        if q:
+            short = q[:24] + ("…" if len(q) > 24 else "")
+            return f"🔍 正在联网检索：{short}"
+        return "🔍 正在联网检索资料"
+    if name == "read_file":
+        path_str = str(raw_args.get("Path") or raw_args.get("path") or "").lower()
+        if path_str.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")):
+            return "🖼️ 正在查看图片内容"
+        return "📄 正在读取文件内容"
+    if name in ("run_command", "mcp_agy-fast_fast_run_checks"):
+        return "⚙️ 正在运行命令与检查"
+    if name in ("edit_file", "write_file", "mcp_agy-fast_fast_apply_edits"):
+        return "✏️ 正在编辑文件"
+    if name in ("mcp_agy-fast_fast_batch_search", "mcp_agy-fast_fast_quick_outline", "mcp_agy-fast_fast_read_slices"):
+        return "🔎 正在检索项目代码"
+    if name == "invoke_subagent":
+        role = str(raw_args.get("Role") or raw_args.get("role") or "").strip()
+        return f"🤖 正在调用子 Agent（{role}）" if role else "🤖 正在调用子 Agent 协作处理"
+    if name == "update_focus":
+        focus = str(raw_args.get("focus") or "").strip()
+        if focus:
+            return f"🎯 {focus[:36]}"
+    if name:
+        return f"🛠️ 正在调用工具（{tool_name}）"
+    return "🧠 正在思考分析中"
+
+
 class AntigravityBackend(AgentBackend):
     """Connects to local Antigravity Desktop (ConversationService) or `agy` CLI.
 
@@ -144,6 +178,16 @@ class AntigravityBackend(AgentBackend):
 
     def on_session_reset(self, session_id: str) -> None:
         self._cli_conversations.pop(session_id, None)
+
+    def export_state(self) -> dict[str, Any]:
+        return {"cli_conversations": dict(self._cli_conversations)}
+
+    def load_state(self, state: dict[str, Any]) -> None:
+        convs = state.get("cli_conversations")
+        if isinstance(convs, dict):
+            self._cli_conversations = {
+                str(k): str(v) for k, v in convs.items() if k and v
+            }
 
     def _has_desktop_ls(self) -> bool:
         return bool(self.ls_address and self.csrf_token)
@@ -239,11 +283,17 @@ class AntigravityBackend(AgentBackend):
         history: list[ChatMessage],
         attachments: list[MediaAttachment] | None = None,
         model_override: str | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> BackendReply:
         full_prompt = self._build_context_prompt(prompt, history, attachments or [])
         target_model = (model_override or self.model or "flash").strip()
         if self._has_desktop_ls():
-            return await self._run_via_desktop_ls(session_id, full_prompt, target_model)
+            return await self._run_via_desktop_ls(
+                session_id,
+                full_prompt,
+                target_model,
+                on_progress=on_progress,
+            )
         binary = self._resolve_binary()
         if binary:
             return await self._run_via_cli(
@@ -253,6 +303,7 @@ class AntigravityBackend(AgentBackend):
                 full_prompt=full_prompt,
                 attachments=attachments or [],
                 model_override=model_override,
+                on_progress=on_progress,
             )
         return BackendReply(
             text=(
@@ -321,6 +372,7 @@ class AntigravityBackend(AgentBackend):
         session_id: str,
         full_prompt: str,
         requested_model: str,
+        on_progress: ProgressCallback | None = None,
     ) -> BackendReply:
         base = f"http://{self.ls_address}/product.v1.ConversationService"
         headers = {
@@ -393,24 +445,48 @@ class AntigravityBackend(AgentBackend):
 
             elapsed = 0.0
             poll_interval = 1.0
-            while elapsed < self.timeout_seconds:
-                await asyncio.sleep(poll_interval)
-                elapsed += poll_interval
-                st_resp = await client.post(
-                    f"{base}/GetConversation",
-                    headers=headers,
-                    json={"conversationId": conv_id},
-                )
-                st_resp.raise_for_status()
-                state = st_resp.json().get("state") or {}
-                run_state = str(state.get("runState", ""))
-                if run_state == "RUN_STATE_IDLE":
-                    break
-            else:
-                return BackendReply(
-                    text=f"⏱️ Antigravity 任务执行超过 {self.timeout_seconds} 秒，请在桌面端查看会话 {conv_id[:8]}。",
-                    model_label=format_antigravity_model_label(preferred_model),
-                )
+            last_stage = ""
+            try:
+                while elapsed < self.timeout_seconds:
+                    await asyncio.sleep(poll_interval)
+                    elapsed += poll_interval
+                    st_resp = await client.post(
+                        f"{base}/GetConversation",
+                        headers=headers,
+                        json={"conversationId": conv_id},
+                    )
+                    st_resp.raise_for_status()
+                    state = st_resp.json().get("state") or {}
+                    run_state = str(state.get("runState", ""))
+                    if run_state == "RUN_STATE_IDLE":
+                        break
+                    if on_progress is not None:
+                        stage = self._read_live_progress(conv_id)
+                        if stage and stage != last_stage:
+                            last_stage = stage
+                            try:
+                                await on_progress(stage)
+                            except Exception:
+                                pass
+                else:
+                    return BackendReply(
+                        text=f"⏱️ Antigravity 任务执行超过 {self.timeout_seconds} 秒，请在桌面端查看会话 {conv_id[:8]}。",
+                        model_label=format_antigravity_model_label(preferred_model),
+                    )
+            except asyncio.CancelledError:
+                if self.auto_archive_turns:
+                    try:
+                        await client.post(
+                            f"{base}/UpdateConversation",
+                            headers=headers,
+                            json={
+                                "conversationId": conv_id,
+                                "annotations": {"archived": True},
+                            },
+                        )
+                    except Exception:
+                        pass
+                raise
 
             if self.auto_archive_turns:
                 try:
@@ -466,6 +542,47 @@ class AntigravityBackend(AgentBackend):
             return "", ""
         return last_content, last_model
 
+    def _read_live_progress(self, conv_id: str) -> str:
+        """Inspect transcript.jsonl to derive a human-readable current execution stage."""
+        transcript = (
+            self.app_data_dir
+            / "brain"
+            / conv_id
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        if not transcript.exists():
+            return ""
+        last_planner: dict[str, Any] | None = None
+        try:
+            for line in transcript.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    entry = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("type") == "PLANNER_RESPONSE":
+                    last_planner = entry
+        except Exception:
+            return ""
+
+        if not last_planner:
+            return "🧠 正在思考分析中"
+        tool_calls = last_planner.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            latest_call = tool_calls[-1]
+            if isinstance(latest_call, dict):
+                return describe_tool_progress(
+                    str(latest_call.get("name") or ""),
+                    latest_call.get("args") if isinstance(latest_call.get("args"), dict) else None,
+                )
+        if last_planner.get("content") or last_planner.get("thinking"):
+            return "✍️ 正在整理最终回复"
+        return "🧠 正在思考分析中"
+
     @staticmethod
     def _build_cli_followup_prompt(
         prompt: str,
@@ -518,28 +635,101 @@ class AntigravityBackend(AgentBackend):
                 )
         return text, "", "SUCCESS", ""
 
-    async def _exec_cli_command(self, cmd: list[str]) -> tuple[int, str, str]:
+    async def _exec_cli_command(
+        self,
+        cmd: list[str],
+        on_progress: ProgressCallback | None = None,
+    ) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=self.workdir or None,
         )
-        try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(),
-                timeout=self.timeout_seconds,
+        if on_progress is None or getattr(proc, "stdout", None) is None:
+            try:
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=self.timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                await self._terminate_process(proc)
+                raise
+            except asyncio.TimeoutError:
+                await self._terminate_process(proc)
+                return -1, "", f"TIMEOUT:{self.timeout_seconds}"
+            return (
+                proc.returncode or 0,
+                stdout.decode("utf-8", errors="replace").strip(),
+                stderr.decode("utf-8", errors="replace").strip(),
             )
+
+        lines: list[str] = []
+        last_stage = ""
+
+        async def _stream_stdout() -> None:
+            nonlocal last_stage
+            assert proc.stdout is not None
+            while True:
+                raw_line = await proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                lines.append(line)
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(ev, dict) and ev.get("event") == "step_update":
+                    upd = ev.get("step_update") or {}
+                    step_type = str(upd.get("step_type") or "")
+                    stage = ""
+                    if step_type == "tool":
+                        tool_info = upd.get("tool_info") if isinstance(upd.get("tool_info"), dict) else {}
+                        stage = describe_tool_progress(
+                            str(upd.get("tool_name") or tool_info.get("name") or ""),
+                            tool_info.get("parameters") if isinstance(tool_info.get("parameters"), dict) else None,
+                        )
+                    elif step_type == "agent_response":
+                        stage = "✍️ 正在生成回复"
+                    if stage and stage != last_stage:
+                        last_stage = stage
+                        try:
+                            await on_progress(stage)
+                        except Exception:
+                            pass
+
+        async def _collect() -> tuple[bytes, int]:
+            assert proc.stderr is not None
+            _, err_bytes = await asyncio.gather(_stream_stdout(), proc.stderr.read())
+            rc = await proc.wait()
+            return err_bytes, rc
+
+        try:
+            err_bytes, rc = await asyncio.wait_for(_collect(), timeout=self.timeout_seconds)
         except asyncio.CancelledError:
             await self._terminate_process(proc)
             raise
         except asyncio.TimeoutError:
             await self._terminate_process(proc)
             return -1, "", f"TIMEOUT:{self.timeout_seconds}"
+
+        # Extract terminal `result` payload if stream-json emitted one
+        final_out = "\n".join(lines).strip()
+        for line in reversed(lines):
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev, dict) and ev.get("event") == "result" and isinstance(ev.get("result"), dict):
+                final_out = json.dumps(ev["result"], ensure_ascii=False)
+                break
         return (
-            proc.returncode or 0,
-            stdout.decode("utf-8", errors="replace").strip(),
-            stderr.decode("utf-8", errors="replace").strip(),
+            rc or 0,
+            final_out,
+            err_bytes.decode("utf-8", errors="replace").strip(),
         )
 
     async def _run_via_cli(
@@ -550,6 +740,7 @@ class AntigravityBackend(AgentBackend):
         full_prompt: str,
         attachments: list[MediaAttachment],
         model_override: str | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> BackendReply:
         existing_conv = self._cli_conversations.get(session_id)
         turn_prompt = (
@@ -558,6 +749,7 @@ class AntigravityBackend(AgentBackend):
             else full_prompt
         )
         cli_model = self._resolve_cli_model(model_override)
+        output_fmt = "stream-json" if on_progress is not None else "json"
 
         def _build_cmd(model_slug: str | None) -> list[str]:
             cmd = [
@@ -565,7 +757,7 @@ class AntigravityBackend(AgentBackend):
                 "-p",
                 turn_prompt,
                 "--output-format",
-                "json",
+                output_fmt,
                 "--dangerously-skip-permissions",
             ]
             if existing_conv:
@@ -574,7 +766,10 @@ class AntigravityBackend(AgentBackend):
                 cmd.extend(["--model", model_slug])
             return cmd
 
-        rc, out_text, err_text = await self._exec_cli_command(_build_cmd(cli_model))
+        rc, out_text, err_text = await self._exec_cli_command(
+            _build_cmd(cli_model),
+            on_progress=on_progress,
+        )
         if rc == -1 and err_text.startswith("TIMEOUT:"):
             return BackendReply(
                 text=f"⏱️ Antigravity 任务执行超过 {self.timeout_seconds} 秒，已自动终止。",
@@ -593,7 +788,10 @@ class AntigravityBackend(AgentBackend):
                 err_combined[:300],
             )
             cli_model = None
-            rc, out_text, err_text = await self._exec_cli_command(_build_cmd(None))
+            rc, out_text, err_text = await self._exec_cli_command(
+                _build_cmd(None),
+                on_progress=on_progress,
+            )
             if rc == -1 and err_text.startswith("TIMEOUT:"):
                 return BackendReply(
                     text=f"⏱️ Antigravity 任务执行超过 {self.timeout_seconds} 秒，已自动终止。",

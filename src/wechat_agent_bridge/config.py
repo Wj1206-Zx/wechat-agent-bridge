@@ -52,7 +52,12 @@ class Settings(BaseSettings):
     ilink_poll_timeout_seconds: int = 40
     allow_from: str = ""
     credentials_file: str = "data/credentials.json"
+    sessions_file: str = "data/sessions.json"
+    max_persisted_history: int = 20
     math_image_enabled: bool = True
+    math_page_max_height: int = 2400
+    progress_initial_delay_seconds: float = 18.0
+    progress_interval_seconds: float = 25.0
 
     def allowed_users(self, bound_user_id: str | None = None) -> set[str]:
         """Return the set of allowed WeChat user IDs.

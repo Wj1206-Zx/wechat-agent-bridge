@@ -41,6 +41,7 @@ class BridgeService:
         self.settings = settings
         self.project_root = project_root or Path.cwd()
         self.credentials_path = (self.project_root / settings.credentials_file).resolve()
+        self.sessions_path = (self.project_root / settings.sessions_file).resolve()
         self.media_dir = (self.project_root / settings.media_dir).resolve()
         self.rendered_dir = (self.media_dir / "rendered").resolve()
 
@@ -74,6 +75,11 @@ class BridgeService:
             allowlist_provider=self._current_allowlist,
             render_math_dir=self.rendered_dir,
             math_image_enabled=settings.math_image_enabled,
+            math_page_max_height=settings.math_page_max_height,
+            state_file=self.sessions_path,
+            max_persisted_history=settings.max_persisted_history,
+            progress_initial_delay=settings.progress_initial_delay_seconds,
+            progress_interval=settings.progress_interval_seconds,
         )
 
         self.connection_state: str = "disconnected"  # disconnected | qr_waiting | scanned | connected | error
@@ -81,6 +87,8 @@ class BridgeService:
         self.active_qr: QRCodeSession | None = None
         self.events: deque[ActivityEvent] = deque(maxlen=100)
         self.sandbox_messages: dict[str, list[dict[str, str]]] = {}
+        self._seen_message_ids: deque[str] = deque()
+        self._seen_message_id_set: set[str] = set()
 
         self._poll_task: asyncio.Task[None] | None = None
         self._qr_task: asyncio.Task[None] | None = None
@@ -212,6 +220,16 @@ class BridgeService:
                     save_credentials(self.credentials_path, self.credentials)
 
                 for msg in batch.messages:
+                    if msg.message_id:
+                        if msg.message_id in self._seen_message_id_set:
+                            logger.debug("Skipping duplicate WeChat message_id=%s", msg.message_id)
+                            continue
+                        self._seen_message_ids.append(msg.message_id)
+                        self._seen_message_id_set.add(msg.message_id)
+                        while len(self._seen_message_ids) > 256:
+                            old_id = self._seen_message_ids.popleft()
+                            self._seen_message_id_set.discard(old_id)
+
                     # Download & decrypt any image / voice / sticker / file attachments
                     downloaded_attachments = []
                     for att in msg.attachments:

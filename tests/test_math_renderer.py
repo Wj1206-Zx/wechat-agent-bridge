@@ -5,12 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from wechat_agent_bridge.math_renderer import (
     find_browser_executable,
     has_complex_math,
     render_markdown_math_to_png,
+    split_tall_png_into_pages,
 )
 
 
@@ -50,3 +51,37 @@ $$h_d(n) = \frac{1}{2\pi} \int_{-\pi}^{\pi} H_d(e^{j\omega}) e^{j\omega n} \, d\
         w, h = img.size
         assert w == 1640  # 820 * 2x Retina scale
         assert 400 < h < 4000
+
+
+def test_split_tall_png_into_pages_avoids_slicing_content_bands(tmp_path: Path) -> None:
+    src = tmp_path / "math_tall.png"
+    width, height = 1640, 4600
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    # Paint dark text-like bands (80px tall) separated by 40px pure-white gaps
+    for y in range(60, height - 100, 120):
+        draw.rectangle([160, y, width - 160, y + 80], fill=(31, 41, 55))
+    img.save(src, format="PNG")
+
+    pages = split_tall_png_into_pages(src, max_page_height=1800)
+    assert len(pages) >= 2
+    assert not src.exists()
+    for idx, p in enumerate(pages):
+        assert p.is_file()
+        assert p.name.endswith(f"_p{idx + 1}.png")
+        with Image.open(p) as page_img:
+            pw, ph = page_img.size
+            assert pw == width
+            assert ph <= 2200
+            # Verify the very top/bottom content edge of cut pages wasn't sliced mid-band
+            if idx > 0:
+                px = page_img.getpixel((width // 2, 38))
+                assert px[0] >= 240 and px[1] >= 240 and px[2] >= 240
+
+
+def test_split_short_png_stays_single_page(tmp_path: Path) -> None:
+    src = tmp_path / "math_short.png"
+    Image.new("RGB", (1640, 1500), (255, 255, 255)).save(src, format="PNG")
+    pages = split_tall_png_into_pages(src, max_page_height=2400)
+    assert pages == [src]
+    assert src.is_file()

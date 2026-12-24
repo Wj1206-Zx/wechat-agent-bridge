@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Awaitable, Callable, Literal
+
+ProgressCallback = Callable[[str], Awaitable[None]]
 
 
 @dataclass(slots=True)
@@ -64,8 +66,10 @@ class AgentBackend(ABC):
         history: list[ChatMessage],
         attachments: list[MediaAttachment] | None = None,
         model_override: str | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> BackendReply:
         """Execute a prompt and return text plus model display metadata."""
+        _ = on_progress
         text = await self.run(
             session_id=session_id,
             prompt=prompt,
@@ -80,6 +84,13 @@ class AgentBackend(ABC):
 
     def on_session_reset(self, session_id: str) -> None:
         """Optional hook called when `/new` resets a user session."""
+
+    def export_state(self) -> dict[str, Any]:
+        """Optional serializable state persisted alongside user sessions."""
+        return {}
+
+    def load_state(self, state: dict[str, Any]) -> None:
+        """Optional hook to restore persisted backend state on startup."""
 
     def health_summary(self) -> str:
         return f"{self.name}: ready"

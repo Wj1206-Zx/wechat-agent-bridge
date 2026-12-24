@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from .backends.base import AgentBackend, ChatMessage, MediaAttachment
 from .formatter import format_for_wechat
-from .math_renderer import has_complex_math, render_markdown_math_to_png
+from .math_renderer import has_complex_math, render_markdown_math_to_pages
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,8 @@ class UserSession:
     history: list[ChatMessage] = field(default_factory=list)
     active_task: asyncio.Task[None] | None = None
     active_prompt: str = ""
+    active_progress: str = ""
+    active_started_at: float = 0.0
 
     # Short debounce buffer so rapid "image + text" or "text + delayed image" merge cleanly
     pending_attachments: list[MediaAttachment] = field(default_factory=list)
@@ -104,7 +109,12 @@ class SessionManager:
         text_merge_delay: float = 2.0,
         render_math_dir: Path | None = None,
         math_image_enabled: bool = True,
+        math_page_max_height: int = 2400,
         show_model_badge: bool = True,
+        state_file: Path | None = None,
+        max_persisted_history: int = 20,
+        progress_initial_delay: float = 18.0,
+        progress_interval: float = 25.0,
     ) -> None:
         if default_backend not in backends:
             raise ValueError(f"Unknown default backend: {default_backend}")
@@ -115,8 +125,138 @@ class SessionManager:
         self.text_merge_delay = text_merge_delay
         self.render_math_dir = render_math_dir
         self.math_image_enabled = math_image_enabled
+        self.math_page_max_height = math_page_max_height
         self.show_model_badge = show_model_badge
+        self.state_file = state_file
+        self.max_persisted_history = max(2, max_persisted_history)
+        self.progress_initial_delay = progress_initial_delay
+        self.progress_interval = progress_interval
         self._sessions: dict[str, UserSession] = {}
+        if self.state_file is not None:
+            self._load_state()
+
+    def _load_state(self) -> None:
+        if self.state_file is None or not self.state_file.is_file():
+            return
+        try:
+            payload = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Failed to load session state %s: %s", self.state_file, exc)
+            return
+        if not isinstance(payload, dict):
+            return
+
+        raw_sessions = payload.get("sessions")
+        if isinstance(raw_sessions, dict):
+            for user_id, item in raw_sessions.items():
+                if not isinstance(item, dict) or str(user_id).startswith("sandbox:"):
+                    continue
+                backend_name = str(item.get("backend_name") or self.default_backend)
+                if backend_name not in self.backends:
+                    backend_name = self.default_backend
+                history: list[ChatMessage] = []
+                for msg in item.get("history") or []:
+                    if not isinstance(msg, dict):
+                        continue
+                    role = str(msg.get("role") or "")
+                    if role not in ("user", "assistant", "system"):
+                        continue
+                    atts: list[MediaAttachment] = []
+                    for att in msg.get("attachments") or []:
+                        if not isinstance(att, dict):
+                            continue
+                        kind = str(att.get("kind") or "")
+                        if kind not in ("image", "voice", "sticker", "file"):
+                            continue
+                        atts.append(
+                            MediaAttachment(
+                                kind=kind,  # type: ignore[arg-type]
+                                local_path=str(att.get("local_path") or ""),
+                                mime_type=str(att.get("mime_type") or ""),
+                                filename=str(att.get("filename") or ""),
+                                transcript=str(att.get("transcript") or ""),
+                            )
+                        )
+                    history.append(
+                        ChatMessage(
+                            role=role,  # type: ignore[arg-type]
+                            content=str(msg.get("content") or ""),
+                            attachments=atts,
+                        )
+                    )
+                model_override = item.get("model_override")
+                self._sessions[str(user_id)] = UserSession(
+                    user_id=str(user_id),
+                    session_id=str(item.get("session_id") or uuid.uuid4().hex[:8]),
+                    backend_name=backend_name,
+                    model_override=str(model_override) if model_override else None,
+                    last_model_label=str(item.get("last_model_label") or ""),
+                    history=history[-self.max_persisted_history :],
+                )
+
+        raw_backend_state = payload.get("backend_state")
+        if isinstance(raw_backend_state, dict):
+            for name, state in raw_backend_state.items():
+                if name in self.backends and isinstance(state, dict):
+                    try:
+                        self.backends[name].load_state(state)
+                    except Exception as exc:
+                        logger.warning("Failed to restore backend %s state: %s", name, exc)
+
+    def _save_state(self) -> None:
+        if self.state_file is None:
+            return
+        try:
+            sessions_dump: dict[str, Any] = {}
+            for uid, sess in self._sessions.items():
+                if uid.startswith("sandbox:"):
+                    continue
+                hist_dump = []
+                for msg in sess.history[-self.max_persisted_history :]:
+                    hist_dump.append(
+                        {
+                            "role": msg.role,
+                            "content": msg.content,
+                            "attachments": [
+                                {
+                                    "kind": a.kind,
+                                    "local_path": a.local_path,
+                                    "mime_type": a.mime_type,
+                                    "filename": a.filename,
+                                    "transcript": a.transcript,
+                                }
+                                for a in msg.attachments
+                            ],
+                        }
+                    )
+                sessions_dump[uid] = {
+                    "session_id": sess.session_id,
+                    "backend_name": sess.backend_name,
+                    "model_override": sess.model_override,
+                    "last_model_label": sess.last_model_label,
+                    "history": hist_dump,
+                }
+
+            backend_state: dict[str, Any] = {}
+            for name, backend in self.backends.items():
+                exported = backend.export_state()
+                if exported:
+                    backend_state[name] = exported
+
+            payload = {
+                "version": 1,
+                "sessions": sessions_dump,
+                "backend_state": backend_state,
+            }
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.state_file.with_suffix(f"{self.state_file.suffix}.tmp")
+            tmp_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self.state_file)
+        except Exception as exc:
+            logger.warning("Failed to persist session state %s: %s", self.state_file, exc)
 
     def get_session(self, user_id: str) -> UserSession:
         session = self._sessions.get(user_id)
@@ -293,6 +433,7 @@ class SessionManager:
             new_id = session.reset()
             for backend in self.backends.values():
                 backend.on_session_reset(old_id)
+            self._save_state()
             await reply(f"✨ 已开启新会话（ID: `{new_id}`），上下文已清空。请直接发消息提问。")
             return
 
@@ -331,6 +472,7 @@ class SessionManager:
                 await reply(f"❌ 未知引擎 `{target}`，可选：{available}")
                 return
             session.backend_name = target
+            self._save_state()
             await reply(
                 f"✅ 已切换当前会话引擎为 `{target}`。\n"
                 f"状态：{self.backends[target].health_summary()}"
@@ -355,18 +497,39 @@ class SessionManager:
             session.last_model_label = ""
             if target_model.lower() in ("default", "reset", "auto"):
                 session.model_override = None
+                self._save_state()
                 await reply(f"✅ 已恢复引擎默认模型（{backend.describe_model(None)}）。")
             else:
                 session.model_override = target_model
+                self._save_state()
                 await reply(
                     f"✅ 已切换目标模型为：`{target_model}`（预计：{backend.describe_model(target_model)}）。\n"
                     "实际执行模型会在每条回复末尾实时标注。"
                 )
             return
 
+        if cmd == "/progress":
+            running = bool(session.active_task and not session.active_task.done())
+            if not running:
+                await reply("ℹ️ 当前没有正在执行的任务。")
+                return
+            elapsed = max(0, int(time.monotonic() - session.active_started_at)) if session.active_started_at else 0
+            stage = session.active_progress or "🧠 正在思考分析中"
+            await reply(
+                f"⏳ 当前任务进度（已耗时 {elapsed} 秒）\n"
+                f"• 提问：{session.active_prompt[:40]}\n"
+                f"• 阶段：{stage}"
+            )
+            return
+
         if cmd == "/status":
             running = bool(session.active_task and not session.active_task.done())
-            state = f"执行中（{session.active_prompt[:20]}...）" if running else "空闲"
+            if running:
+                elapsed = max(0, int(time.monotonic() - session.active_started_at)) if session.active_started_at else 0
+                stage = f" · {session.active_progress}" if session.active_progress else ""
+                state = f"执行中（已耗时 {elapsed}s{stage}）"
+            else:
+                state = "空闲"
             turns = len(session.history) // 2
             queued = len(session.queued_texts) + len(session.queued_attachments)
             backend = self.backends[session.backend_name]
@@ -385,10 +548,11 @@ class SessionManager:
         if cmd == "/help":
             await reply(
                 "📖 微信 IM × AI Agent 指令说明\n"
-                "• 直接发消息 / 图片 / 语音：自动合并连发内容并保持多轮上下文\n"
+                "• 直接发消息 / 图片 / 语音：自动合并连发内容，多轮上下文与模型偏好自动持久化\n"
                 "• `/new`：新建会话并清空历史上下文\n"
                 "• `/stop`：立即停止当前正在执行的任务\n"
-                "• `/model <name>`：实时切换模型（如 `he` / `ne` / `ca` / `hy` / `pro` / `flash`）\n"
+                "• `/progress`：查看当前长任务的实时执行阶段\n"
+                "• `/model <name>`：实时切换模型（如 `he` / `he low` / `ne medium` / `ca` / `hy` / `opus` / `sonnet`）\n"
                 "• `/backend <name>`：切换 AI 引擎（antigravity / openai / mock）\n"
                 "• `/status`：查看当前会话、模型与引擎状态"
             )
@@ -413,6 +577,42 @@ class SessionManager:
                 pass
             raise
 
+    async def _progress_reporter(
+        self,
+        session: UserSession,
+        reply: ReplyCallback,
+    ) -> None:
+        """Send throttled progress updates to WeChat for long-running tasks."""
+        try:
+            await asyncio.sleep(self.progress_initial_delay)
+            sent_count = 0
+            last_sent_stage = ""
+            last_sent_at = 0.0
+            max_notices = 3
+
+            while sent_count < max_notices:
+                now = time.monotonic()
+                elapsed = max(1, int(now - session.active_started_at)) if session.active_started_at else int(self.progress_initial_delay)
+                stage = session.active_progress or "🧠 正在思考分析中"
+                should_send = (
+                    sent_count == 0
+                    or stage != last_sent_stage
+                    or (now - last_sent_at) >= max(45.0, self.progress_interval * 1.8)
+                )
+                if should_send:
+                    try:
+                        await reply(f"⏳ 正在处理中（已耗时 {elapsed} 秒）：{stage}")
+                        sent_count += 1
+                        last_sent_stage = stage
+                        last_sent_at = now
+                    except Exception as exc:
+                        logger.debug("Progress reply failed: %s", exc)
+                if sent_count >= max_notices:
+                    break
+                await asyncio.sleep(max(1.0, self.progress_interval))
+        except asyncio.CancelledError:
+            raise
+
     async def _run_agent_turn(
         self,
         session: UserSession,
@@ -423,9 +623,29 @@ class SessionManager:
         on_typing: TypingCallback | None = None,
     ) -> None:
         backend = self.backends[session.backend_name]
+        session.active_started_at = time.monotonic()
+        session.active_progress = "🧠 正在思考分析中"
+
         typing_task: asyncio.Task[None] | None = None
         if on_typing is not None:
             typing_task = asyncio.create_task(self._typing_heartbeat(on_typing))
+
+        progress_task: asyncio.Task[None] | None = None
+        if self.progress_initial_delay > 0:
+            progress_task = asyncio.create_task(self._progress_reporter(session, reply))
+
+        async def _on_progress(stage: str) -> None:
+            if stage:
+                session.active_progress = stage
+
+        async def _cancel_bg_tasks() -> None:
+            for bg in (progress_task, typing_task):
+                if bg and not bg.done():
+                    bg.cancel()
+                    try:
+                        await bg
+                    except asyncio.CancelledError:
+                        pass
 
         try:
             result = await backend.run_with_meta(
@@ -434,7 +654,16 @@ class SessionManager:
                 history=list(session.history),
                 attachments=attachments,
                 model_override=session.model_override,
+                on_progress=_on_progress,
             )
+            # Stop progress notifications before emitting the final answer
+            if progress_task and not progress_task.done():
+                progress_task.cancel()
+                try:
+                    await progress_task
+                except asyncio.CancelledError:
+                    pass
+
             answer = result.text
             model_label = result.model_label or backend.describe_model(session.model_override)
             session.last_model_label = model_label
@@ -443,8 +672,9 @@ class SessionManager:
                 ChatMessage(role="user", content=prompt, attachments=attachments)
             )
             session.history.append(ChatMessage(role="assistant", content=answer))
+            self._save_state()
 
-            # Smart math image rendering: when reply has complex formulas, render a crisp PNG
+            # Smart math image rendering: when reply has complex formulas, render crisp paginated PNGs
             if (
                 self.math_image_enabled
                 and self.render_math_dir is not None
@@ -453,12 +683,16 @@ class SessionManager:
             ):
                 try:
                     footer = f"WeChat Agent Bridge · {model_label}"
-                    png_path = await render_markdown_math_to_png(
+                    page_paths = await render_markdown_math_to_pages(
                         answer,
                         self.render_math_dir,
+                        max_page_height=self.math_page_max_height,
                         footer_text=footer,
                     )
-                    await reply_image(png_path, answer)
+                    for idx, png_path in enumerate(page_paths):
+                        await reply_image(png_path, answer)
+                        if idx < len(page_paths) - 1:
+                            await asyncio.sleep(0.35)
                     return
                 except Exception as exc:
                     logger.warning("Math image render/send failed, falling back to text: %s", exc)
@@ -472,14 +706,11 @@ class SessionManager:
         except Exception as exc:
             await reply(f"❌ 执行任务时发生错误：{exc}")
         finally:
-            if typing_task and not typing_task.done():
-                typing_task.cancel()
-                try:
-                    await typing_task
-                except asyncio.CancelledError:
-                    pass
+            await _cancel_bg_tasks()
 
             session.active_prompt = ""
+            session.active_progress = ""
+            session.active_started_at = 0.0
             if session.active_task is asyncio.current_task():
                 session.active_task = None
 

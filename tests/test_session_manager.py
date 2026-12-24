@@ -319,3 +319,124 @@ async def test_antigravity_cli_mode_model_json_and_conversation_reuse(monkeypatc
     assert "conv-abc-123" in recorded_cmds[1]
     assert "gemini-4-neon-medium" in recorded_cmds[1]
     assert "/tmp/test.jpg" in recorded_cmds[1][recorded_cmds[1].index("-p") + 1]
+
+
+@pytest.mark.asyncio
+async def test_session_persistence_survives_restart(tmp_path: Path) -> None:
+    from wechat_agent_bridge.backends.antigravity import AntigravityBackend
+    from wechat_agent_bridge.backends.base import MediaAttachment
+
+    state_file = tmp_path / "sessions.json"
+    agy1 = AntigravityBackend(cli_path="agy", ls_address="", csrf_token="")
+    agy1._cli_conversations["s-fixed"] = "conv-persisted-99"
+
+    manager1 = SessionManager(
+        backends={"mock": MockBackend(normal_delay=0.01), "antigravity": agy1},
+        default_backend="mock",
+        media_merge_delay=0.0,
+        text_merge_delay=0.0,
+        state_file=state_file,
+    )
+
+    replies: list[str] = []
+
+    async def capture(text: str) -> None:
+        replies.append(text)
+
+    await manager1.handle_message("wx-user-1", "/model he low", capture)
+    img = MediaAttachment(kind="image", local_path="D:/tmp/q.png", mime_type="image/png")
+    await manager1.handle_message("wx-user-1", "这道积分题怎么做", capture, attachments=[img])
+    await manager1.wait_for_user("wx-user-1")
+    saved_session_id = manager1.get_session("wx-user-1").session_id
+    assert state_file.is_file()
+
+    # Recreate fresh SessionManager and AntigravityBackend from disk state
+    agy2 = AntigravityBackend(cli_path="agy", ls_address="", csrf_token="")
+    manager2 = SessionManager(
+        backends={"mock": MockBackend(normal_delay=0.01), "antigravity": agy2},
+        default_backend="mock",
+        media_merge_delay=0.0,
+        text_merge_delay=0.0,
+        state_file=state_file,
+    )
+    restored = manager2.get_session("wx-user-1")
+    assert restored.session_id == saved_session_id
+    assert restored.model_override == "he low"
+    assert len(restored.history) == 2
+    assert restored.history[0].content == "这道积分题怎么做"
+    assert restored.history[0].attachments[0].local_path == "D:/tmp/q.png"
+    assert agy2._cli_conversations.get("s-fixed") == "conv-persisted-99"
+
+
+@pytest.mark.asyncio
+async def test_long_task_progress_broadcast_and_progress_command(tmp_path: Path) -> None:
+    import json
+
+    from wechat_agent_bridge.backends.antigravity import AntigravityBackend
+    from wechat_agent_bridge.backends.base import AgentBackend, BackendReply, ChatMessage, MediaAttachment, ProgressCallback
+
+    # 1. Verify Antigravity transcript live progress parsing
+    conv_id = "conv-progress-test"
+    tp = tmp_path / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    tp.write_text(
+        json.dumps(
+            {
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-helium-high",
+                "tool_calls": [{"name": "search_web", "args": {"query": "Google AI Pro Colab"}}],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    agy = AntigravityBackend(app_data_dir=tmp_path)
+    assert "正在联网检索" in agy._read_live_progress(conv_id)
+
+    # 2. Verify SessionManager throttled progress broadcast + /progress command
+    class SlowProgressBackend(AgentBackend):
+        name = "slow"
+
+        async def run(self, session_id, prompt, history, attachments=None, model_override=None) -> str:
+            return "done"
+
+        async def run_with_meta(
+            self,
+            session_id: str,
+            prompt: str,
+            history: list[ChatMessage],
+            attachments: list[MediaAttachment] | None = None,
+            model_override: str | None = None,
+            on_progress: ProgressCallback | None = None,
+        ) -> BackendReply:
+            if on_progress:
+                await on_progress("🔍 正在联网检索资料")
+            await asyncio.sleep(0.18)
+            if on_progress:
+                await on_progress("⚙️ 正在运行命令与检查")
+            await asyncio.sleep(0.16)
+            return BackendReply(text="全部完成啦！", model_label="Slow · test")
+
+    replies: list[str] = []
+
+    async def capture(text: str) -> None:
+        replies.append(text)
+
+    manager = SessionManager(
+        backends={"slow": SlowProgressBackend()},
+        default_backend="slow",
+        media_merge_delay=0.0,
+        text_merge_delay=0.0,
+        progress_initial_delay=0.08,
+        progress_interval=0.12,
+    )
+
+    await manager.handle_message("u9", "帮我查一下资料", capture)
+    await asyncio.sleep(0.04)
+    await manager.handle_message("u9", "/progress", capture)
+    await manager.wait_for_user("u9")
+
+    assert any("当前任务进度" in r and "正在联网检索资料" in r for r in replies)
+    assert any("⏳ 正在处理中" in r for r in replies)
+    assert any("全部完成啦！" in r for r in replies)
+    assert manager.get_session("u9").active_progress == ""
