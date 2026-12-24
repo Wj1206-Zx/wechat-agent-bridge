@@ -344,14 +344,15 @@ class SessionManager:
                 await reply(
                     f"🤖 当前模型：{current_desc}\n"
                     "切换指令示例：\n"
-                    "• `/model he` 或 `/model helium`（Gemini Helium）\n"
-                    "• `/model ne` 或 `/model neon`（Gemini 4 Neon）\n"
-                    "• `/model ca` 或 `/model carbon`（Gemini 4 Carbon）\n"
-                    "• `/model hy` 或 `/model hydrogen`（Gemini 4 Hydrogen）\n"
+                    "• `/model he` 或 `/model he low`（Gemini Helium，支持 `low`/`medium`/`high`）\n"
+                    "• `/model ne` 或 `/model ne medium`（Gemini 4 Neon，支持 `low`/`medium`/`high`/`xhigh`）\n"
+                    "• `/model ca` / `/model hy`（Gemini 4 Carbon / Hydrogen）\n"
+                    "• `/model opus` / `/model sonnet`（Claude Opus / Sonnet）\n"
                     "• `/model flash` / `/model pro` / `/model default`"
                 )
                 return
-            target_model = parts[1].strip()
+            target_model = " ".join(parts[1:]).strip()
+            session.last_model_label = ""
             if target_model.lower() in ("default", "reset", "auto"):
                 session.model_override = None
                 await reply(f"✅ 已恢复引擎默认模型（{backend.describe_model(None)}）。")

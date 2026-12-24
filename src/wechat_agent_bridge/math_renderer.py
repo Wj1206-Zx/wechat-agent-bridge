@@ -63,6 +63,7 @@ def find_browser_executable() -> str | None:
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -92,7 +93,7 @@ _HTML_TEMPLATE = r"""<!DOCTYPE html>
       margin: 0;
       padding: 0;
       background: __CANVAS_BG__;
-      font-family: "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       color: #1f2937;
       -webkit-font-smoothing: antialiased;
     }
@@ -296,8 +297,12 @@ async def render_markdown_math_to_png(
     output_dir.mkdir(parents=True, exist_ok=True)
     out_png = (output_dir / f"math_{uuid.uuid4().hex[:8]}.png").resolve()
 
-    tmp_root = Path(os.environ.get("TEMP_RENDER_DIR", "D:/temp"))
-    if not tmp_root.parent.exists():
+    env_tmp = os.environ.get("TEMP_RENDER_DIR", "").strip()
+    if env_tmp:
+        tmp_root = Path(env_tmp)
+    elif os.name == "nt" and Path("D:/").exists():
+        tmp_root = Path("D:/temp")
+    else:
         tmp_root = Path(tempfile.gettempdir())
     tmp_root.mkdir(parents=True, exist_ok=True)
     html_file = (tmp_root / f"render_{uuid.uuid4().hex[:8]}.html").resolve()

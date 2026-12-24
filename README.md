@@ -25,7 +25,7 @@ flowchart LR
 
 * **官方 iLink 协议与多模态接收**：完整实现 `get_bot_qrcode`、`get_qrcode_status`、`getupdates`（长轮询超时零延迟续连、断网/切代理自动重建连接池、401 自动识别失效、游标持久化）、`sendmessage`（防静默丢包 + 超长文本自动分段）；支持接收**文本、微信语音（自动提取 ASR 转文字）、图片（腾讯 CDN AES-128-ECB 自动解密）、表情包与文件附件**。
 * **双引擎可插拔架构**：
-  * `antigravity`：自动直连本机 **Antigravity Desktop**（无需单独装 `agy` CLI，支持多轮上下文衔接 + 临时单轮会话自动归档防刷屏），也支持 `agy` CLI（`--resume` 复用会话）且 `/stop` 时立即终止子进程。
+  * `antigravity`：自动直连本机 **Antigravity Desktop**（无需单独装 `agy` CLI，支持多轮上下文衔接 + 临时单轮会话自动归档防刷屏），也支持 `agy` CLI（`--conversation` 复用会话、`--model` 实时切换模型、`--output-format json`）且 `/stop` 时立即终止子进程。
   * `openai`：支持 OpenAI、Gemini OpenAI 兼容端点、DeepSeek、通义千问等所有 `/chat/completions` 接口，并自动将解密后的微信图片/表情包以多模态 `image_url` 发给视觉模型。
   * `mock`：内置零配置演示模式，输入包含「慢」的文本可模拟长任务并实测 `/stop` 中断。
 * **智能高清公式发图**：日常聊天直发简洁文字；当回复包含积分、分式、矩阵、上下标等复杂 LaTeX 公式时，自动使用离线 KaTeX + 本地无头浏览器渲染成 **2x Retina 高清排版长图**，并通过腾讯 CDN AES-128-ECB 加密上传直接发回微信图片（发图异常时自动降级为 Unicode 纯文本兜底）。
@@ -67,6 +67,20 @@ wechat-bridge
 
 ---
 
+## Google Colab 云端一键部署
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Wj1206-Zx/wechat-agent-bridge/blob/main/deploy/colab_deploy.ipynb)
+
+点击上方按钮即可在 Google Colab 中打开 [deploy/colab_deploy.ipynb](deploy/colab_deploy.ipynb)，按顺序运行单元格完成部署：
+1. 自动挂载 Google Drive、安装项目依赖、官方 `agy` CLI 及无头 Chrome + 中文字体（支持高清公式发图）。
+2. 执行 `agy login --no-browser` 完成 Google 账号 OAuth 授权。
+3. 自动生成 `.env` 并将微信登录凭证持久化到 `Google Drive/wechat-agent-bridge/credentials.json`。
+4. 启动桥接服务并在 Colab 单元格内直接显示微信扫码二维码（同时输出 Web 控制台代理链接）。
+
+> 注意：推荐选择 **CPU 运行时**（节省 Compute Units），且不要同时在本机与 Colab 上运行同一个微信 Bot。
+
+---
+
 ## 聊天指令速查
 
 | 指令 | 作用 |
@@ -74,7 +88,7 @@ wechat-bridge
 | 直接发消息 | 向当前引擎提问或交办任务（自动维护多轮上下文） |
 | `/new` | 立即终止当前任务（如有）并开启全新会话 |
 | `/stop` | 立即停止正在执行的 AI 任务 |
-| `/model <name>` | 实时切换模型（支持 `he` / `ne` / `ca` / `hy` / `pro` / `flash` / `default`，回复与公式图底部会标注实际模型） |
+| `/model <name>` | 实时切换模型（支持 `he` / `he low` / `ne medium` / `ca` / `hy` / `opus` / `sonnet` / `pro` / `flash` / `default`，回复与公式图底部会标注实际模型） |
 | `/backend <name>` | 切换当前会话引擎（`antigravity` / `openai` / `mock`） |
 | `/status` | 查看会话 ID、当前引擎、轮次与任务状态 |
 | `/help` | 查看指令帮助 |

@@ -202,3 +202,120 @@ async def test_model_command_and_badge_and_typing_indicator() -> None:
     assert any("—— Mock · he" in r for r in replies)
     assert typing_events[0] is True
     assert typing_events[-1] is False
+
+
+@pytest.mark.asyncio
+async def test_antigravity_model_alias_resolution_and_error_matching() -> None:
+    from wechat_agent_bridge.backends.antigravity import (
+        AntigravityBackend,
+        _match_available_model_from_error,
+        format_antigravity_model_label,
+    )
+
+    resolve = AntigravityBackend._resolve_model_target
+    assert resolve("he") == ("gemini-helium-high", "flash")
+    assert resolve("helium") == ("gemini-helium-high", "flash")
+    assert resolve("he low") == ("gemini-helium-low", "flash")
+    assert resolve("he-med") == ("gemini-helium-medium", "flash")
+    assert resolve("ne") == ("gemini-4-neon-high", "pro")
+    assert resolve("ne xhigh") == ("gemini-4-neon-xhigh", "pro")
+    assert resolve("ca") == ("gemini-4-carbon-high", "pro")
+    assert resolve("hy") == ("gemini-4-hydrogen-high", "flash")
+    assert resolve("opus") == ("claude-opus-5-5-high", "pro")
+    assert resolve("sonnet") == ("claude-sonnet-5-5-high", "pro")
+    assert resolve("flash") == ("flash", "flash")
+    assert resolve("pro") == ("pro", "pro")
+    assert resolve("gemini-helium-low") == ("gemini-helium-low", "flash")
+    assert resolve("gemini-3.5-flash-lite") == ("gemini-3.5-flash-lite", "flash")
+
+    assert format_antigravity_model_label("claude-opus-5-5-high") == "Antigravity · Claude Opus · high"
+    assert format_antigravity_model_label("claude-sonnet-5-5-medium") == "Antigravity · Claude Sonnet · medium"
+
+    err_payload = (
+        '{"code":"invalid_argument","message":"invalid_argument: unknown model \\"gemini-helium\\"; '
+        "available models: claude-opus-5-5-high, claude-sonnet-5-5-medium, "
+        "gemini-4-neon-medium, gemini-helium-high, gemini-helium-low, gemini-helium-medium "
+        '(error ID: 1ebea13a169449ef842703a1d8703615)"}'
+    )
+    assert _match_available_model_from_error("gemini-helium", err_payload) == "gemini-helium-high"
+    assert _match_available_model_from_error("gemini-helium-xhigh", err_payload) == "gemini-helium-high"
+    assert _match_available_model_from_error("gemini-4-neon", err_payload) == "gemini-4-neon-medium"
+    assert _match_available_model_from_error("unknown-xyz", err_payload) is None
+
+    replies: list[str] = []
+    manager = SessionManager(
+        backends={"mock": MockBackend(normal_delay=0.01)},
+        default_backend="mock",
+        media_merge_delay=0.0,
+        text_merge_delay=0.0,
+    )
+
+    async def capture(text: str) -> None:
+        replies.append(text)
+
+    session = manager.get_session("u8")
+    session.last_model_label = "Antigravity · Hydrogen (hy) · high"
+    await manager.handle_message("u8", "/model he low", capture)
+    assert session.model_override == "he low"
+    assert session.last_model_label == ""
+    assert "he low" in replies[-1]
+
+
+@pytest.mark.asyncio
+async def test_antigravity_cli_mode_model_json_and_conversation_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from wechat_agent_bridge.backends.antigravity import AntigravityBackend
+    from wechat_agent_bridge.backends.base import MediaAttachment
+
+    assert AntigravityBackend._resolve_cli_model(None) is None
+    assert AntigravityBackend._resolve_cli_model("he") == "gemini-helium-high"
+    assert AntigravityBackend._resolve_cli_model("ne medium") == "gemini-4-neon-medium"
+    assert AntigravityBackend._resolve_cli_model("pro") == "gemini-4-neon-high"
+    assert AntigravityBackend._resolve_cli_model("flash") == "gemini-4-hydrogen-high"
+
+    recorded_cmds: list[list[str]] = []
+
+    class FakeProc:
+        def __init__(self, payload: dict[str, object], rc: int = 0) -> None:
+            self._payload = payload
+            self.returncode = rc
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return json.dumps(self._payload).encode("utf-8"), b""
+
+    responses = [
+        {"conversation_id": "conv-abc-123", "status": "SUCCESS", "response": "第一轮回答"},
+        {"conversation_id": "conv-abc-123", "status": "SUCCESS", "response": "第二轮回答"},
+    ]
+
+    async def fake_exec(*cmd: str, **kwargs: object) -> FakeProc:
+        recorded_cmds.append(list(cmd))
+        return FakeProc(responses[len(recorded_cmds) - 1])
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    backend = AntigravityBackend(
+        cli_path="/usr/local/bin/agy",
+        ls_address="",
+        csrf_token="",
+    )
+    monkeypatch.setattr(backend, "_resolve_binary", lambda: "/usr/local/bin/agy")
+
+    r1 = await backend.run_with_meta("sess-1", "你好", [], model_override="he low")
+    assert r1.text == "第一轮回答"
+    assert r1.model_label == "Antigravity · Helium (he) · low"
+    assert "--model" in recorded_cmds[0]
+    assert "gemini-helium-low" in recorded_cmds[0]
+    assert "--output-format" in recorded_cmds[0]
+    assert "--dangerously-skip-permissions" in recorded_cmds[0]
+    assert "--conversation" not in recorded_cmds[0]
+
+    img = MediaAttachment(kind="image", local_path="/tmp/test.jpg", mime_type="image/jpeg")
+    r2 = await backend.run_with_meta("sess-1", "看这张图", [], attachments=[img], model_override="ne medium")
+    assert r2.text == "第二轮回答"
+    assert r2.model_label == "Antigravity · Neon (ne) · medium"
+    assert "--conversation" in recorded_cmds[1]
+    assert "conv-abc-123" in recorded_cmds[1]
+    assert "gemini-4-neon-medium" in recorded_cmds[1]
+    assert "/tmp/test.jpg" in recorded_cmds[1][recorded_cmds[1].index("-p") + 1]

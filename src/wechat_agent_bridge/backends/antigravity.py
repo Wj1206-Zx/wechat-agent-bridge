@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -13,24 +15,67 @@ import httpx
 
 from .base import AgentBackend, BackendReply, ChatMessage, MediaAttachment
 
-_MODEL_ALIAS_MAP: dict[str, tuple[str, str]] = {
-    # alias -> (preferred_model_id, fallback_tier)
-    "he": ("gemini-helium", "flash"),
-    "helium": ("gemini-helium", "flash"),
-    "ne": ("gemini-4-neon", "pro"),
-    "neon": ("gemini-4-neon", "pro"),
-    "ca": ("gemini-4-carbon", "pro"),
-    "carbon": ("gemini-4-carbon", "pro"),
-    "hy": ("gemini-4-hydrogen", "flash"),
-    "hydrogen": ("gemini-4-hydrogen", "flash"),
-    "flash": ("flash", "flash"),
-    "flash_lite": ("flash_lite", "flash_lite"),
-    "pro": ("pro", "pro"),
+logger = logging.getLogger(__name__)
+
+_FAMILY_ALIAS_MAP: dict[str, tuple[str, str, str]] = {
+    # alias -> (model_prefix, default_effort, fallback_tier)
+    "he": ("gemini-helium", "high", "flash"),
+    "helium": ("gemini-helium", "high", "flash"),
+    "ne": ("gemini-4-neon", "high", "pro"),
+    "neon": ("gemini-4-neon", "high", "pro"),
+    "ca": ("gemini-4-carbon", "high", "pro"),
+    "carbon": ("gemini-4-carbon", "high", "pro"),
+    "hy": ("gemini-4-hydrogen", "high", "flash"),
+    "hydrogen": ("gemini-4-hydrogen", "high", "flash"),
+    "opus": ("claude-opus-5-5", "high", "pro"),
+    "sonnet": ("claude-sonnet-5-5", "high", "pro"),
+}
+
+_TIER_ALIASES: set[str] = {"flash", "flash_lite", "pro"}
+
+_EFFORT_ALIASES: dict[str, str] = {
+    "low": "low",
+    "med": "medium",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "extra_high": "xhigh",
+    "extra-high": "xhigh",
 }
 
 
+def _match_available_model_from_error(preferred_model: str, error_text: str) -> str | None:
+    """Parse Antigravity 400 error text and return the best matching available model."""
+    m = re.search(r"available models:\s*([^\n\"]+)", error_text, flags=re.IGNORECASE)
+    if not m:
+        return None
+    raw_list = re.sub(r"\s*\(error ID:.*$", "", m.group(1), flags=re.IGNORECASE).strip()
+    available = [item.strip().strip('"\',.;') for item in raw_list.split(",") if item.strip()]
+    if not available:
+        return None
+
+    low_pref = preferred_model.strip().lower()
+    for cand in available:
+        if cand.lower() == low_pref:
+            return cand
+
+    # Derive family prefix by stripping trailing effort suffix if present
+    prefix = re.sub(r"-(?:xhigh|extra_high|extra-high|high|medium|low)$", "", low_pref)
+    matches = [cand for cand in available if cand.lower().startswith(f"{prefix}-")]
+    if not matches:
+        matches = [cand for cand in available if cand.lower().startswith(prefix)]
+    if not matches:
+        return None
+
+    for suffix in ("-high", "-medium", "-low"):
+        for cand in matches:
+            if cand.lower().endswith(suffix):
+                return cand
+    return matches[0]
+
+
 def format_antigravity_model_label(raw_model: str) -> str:
-    """Format a raw Antigravity model ID into a clear badge showing he/ne/ca/hy."""
+    """Format a raw Antigravity model ID into a clear badge showing he/ne/ca/hy or Claude."""
     m = (raw_model or "").strip()
     if not m:
         return "Antigravity"
@@ -53,6 +98,10 @@ def format_antigravity_model_label(raw_model: str) -> str:
         family = "Hydrogen (hy)"
     elif "argon" in low:
         family = "Argon (ar)"
+    elif "claude-opus" in low:
+        family = "Claude Opus"
+    elif "claude-sonnet" in low:
+        family = "Claude Sonnet"
 
     if family:
         return f"Antigravity · {family}" + (f" · {tier}" if tier else "")
@@ -90,7 +139,7 @@ class AntigravityBackend(AgentBackend):
         self.app_data_dir = app_data_dir or (Path.home() / ".gemini" / "antigravity")
         self.model = model
         self.auto_archive_turns = auto_archive_turns
-        # Maps WeChat session_id -> CLI conversation ID for `--resume` reuse
+        # Maps WeChat session_id -> CLI conversation ID for `--conversation` reuse
         self._cli_conversations: dict[str, str] = {}
 
     def on_session_reset(self, session_id: str) -> None:
@@ -102,7 +151,17 @@ class AntigravityBackend(AgentBackend):
     def _resolve_binary(self) -> str | None:
         if Path(self.cli_path).is_file():
             return self.cli_path
-        return shutil.which(self.cli_path)
+        found = shutil.which(self.cli_path)
+        if found:
+            return found
+        if self.cli_path == "agy":
+            for candidate in (
+                Path.home() / ".local" / "bin" / "agy",
+                Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+            ):
+                if candidate.is_file():
+                    return str(candidate)
+        return None
 
     def health_summary(self) -> str:
         if self._has_desktop_ls():
@@ -122,10 +181,39 @@ class AntigravityBackend(AgentBackend):
 
     @staticmethod
     def _resolve_model_target(requested: str) -> tuple[str, str]:
-        key = requested.strip().lower()
-        if key in _MODEL_ALIAS_MAP:
-            return _MODEL_ALIAS_MAP[key]
-        return requested.strip(), "flash"
+        raw = requested.strip()
+        low = raw.lower()
+        if low in _TIER_ALIASES:
+            return low, low
+
+        # Support space- or hyphen-separated alias + effort, e.g. "he low", "he-med", "ne xhigh"
+        tokens = [t for t in re.split(r"[\s]+", low) if t]
+        if len(tokens) == 1 and "-" in tokens[0]:
+            head, tail = tokens[0].rsplit("-", 1)
+            if head in _FAMILY_ALIAS_MAP and tail in _EFFORT_ALIASES:
+                tokens = [head, tail]
+
+        if tokens and tokens[0] in _FAMILY_ALIAS_MAP:
+            prefix, default_effort, fallback_tier = _FAMILY_ALIAS_MAP[tokens[0]]
+            effort = default_effort
+            if len(tokens) >= 2 and tokens[1] in _EFFORT_ALIASES:
+                effort = _EFFORT_ALIASES[tokens[1]]
+            return f"{prefix}-{effort}", fallback_tier
+
+        return raw, "flash"
+
+    @classmethod
+    def _resolve_cli_model(cls, model_override: str | None) -> str | None:
+        """Resolve a user model override into an `agy --model` slug (or None for CLI default)."""
+        if not model_override or not model_override.strip():
+            return None
+        preferred, _ = cls._resolve_model_target(model_override)
+        tier_to_cli = {
+            "flash": "gemini-4-hydrogen-high",
+            "flash_lite": "gemini-3.5-flash-lite",
+            "pro": "gemini-4-neon-high",
+        }
+        return tier_to_cli.get(preferred, preferred)
 
     async def run(
         self,
@@ -158,11 +246,13 @@ class AntigravityBackend(AgentBackend):
             return await self._run_via_desktop_ls(session_id, full_prompt, target_model)
         binary = self._resolve_binary()
         if binary:
-            text = await self._run_via_cli(session_id, binary, prompt, full_prompt)
-            return BackendReply(
-                text=text,
-                model_label=format_antigravity_model_label(target_model),
-                raw_model=target_model,
+            return await self._run_via_cli(
+                session_id=session_id,
+                binary=binary,
+                raw_prompt=prompt,
+                full_prompt=full_prompt,
+                attachments=attachments or [],
+                model_override=model_override,
             )
         return BackendReply(
             text=(
@@ -259,12 +349,39 @@ class AntigravityBackend(AgentBackend):
                 headers=headers,
                 json=_make_create_body(preferred_model),
             )
-            if resp.status_code >= 400 and preferred_model != fallback_tier:
-                resp = await client.post(
-                    f"{base}/CreateConversation",
-                    headers=headers,
-                    json=_make_create_body(fallback_tier),
+            if resp.status_code >= 400:
+                err_text = resp.text
+                logger.warning(
+                    "CreateConversation rejected model %r (HTTP %s): %s",
+                    preferred_model,
+                    resp.status_code,
+                    err_text[:500],
                 )
+                matched = _match_available_model_from_error(preferred_model, err_text)
+                if matched and matched != preferred_model:
+                    resp = await client.post(
+                        f"{base}/CreateConversation",
+                        headers=headers,
+                        json=_make_create_body(matched),
+                    )
+                    if resp.status_code >= 400:
+                        logger.warning(
+                            "CreateConversation rejected matched model %r (HTTP %s): %s",
+                            matched,
+                            resp.status_code,
+                            resp.text[:500],
+                        )
+                if resp.status_code >= 400 and fallback_tier != preferred_model:
+                    logger.warning(
+                        "Falling back to tier %r after model %r failed",
+                        fallback_tier,
+                        preferred_model,
+                    )
+                    resp = await client.post(
+                        f"{base}/CreateConversation",
+                        headers=headers,
+                        json=_make_create_body(fallback_tier),
+                    )
             resp.raise_for_status()
             conv = resp.json().get("conversation") or {}
             conv_id = str(conv.get("id", "")).strip()
@@ -349,25 +466,65 @@ class AntigravityBackend(AgentBackend):
             return "", ""
         return last_content, last_model
 
-    async def _run_via_cli(
-        self,
-        session_id: str,
-        binary: str,
-        raw_prompt: str,
-        full_prompt: str,
+    @staticmethod
+    def _build_cli_followup_prompt(
+        prompt: str,
+        attachments: list[MediaAttachment],
     ) -> str:
-        existing_conv = self._cli_conversations.get(session_id)
-        if existing_conv:
-            cmd = [binary, "--resume", existing_conv, "-p", raw_prompt]
-        else:
-            cmd = [binary, "-p", full_prompt]
+        lines = [prompt]
+        media_notes: list[str] = []
+        for att in attachments:
+            if att.local_path:
+                media_notes.append(f"- [{att.kind}] 本地文件绝对路径：`{att.local_path}`")
+            elif att.transcript:
+                media_notes.append(f"- [{att.kind}] 内容：{att.transcript}")
+        if media_notes:
+            lines.append(
+                "【附带的微信媒体文件（请务必先调用 read_file 工具直接读取上述绝对路径的图片/文件内容后再作答）】"
+            )
+            lines.extend(media_notes)
+        lines.append(
+            "【微信回复格式要求】日常文字对话请保持简洁清晰；"
+            "若涉及数学公式推导，请直接使用标准 Markdown 与 LaTeX（$...$、$$...$$）。"
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _parse_cli_json_output(out_text: str) -> tuple[str, str, str, str]:
+        """Parse `agy --output-format json` stdout into (response, conversation_id, status, error)."""
+        text = out_text.strip()
+        if not text:
+            return "", "", "", ""
+        candidates = [text]
+        # Sometimes non-JSON preamble precedes the final JSON line
+        for line in reversed(text.splitlines()):
+            s = line.strip()
+            if s.startswith("{") and s.endswith("}"):
+                candidates.append(s)
+                break
+        for cand in candidates:
+            try:
+                data = json.loads(cand)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(data, dict) and any(
+                k in data for k in ("response", "conversation_id", "status", "error")
+            ):
+                return (
+                    str(data.get("response") or "").strip(),
+                    str(data.get("conversation_id") or "").strip(),
+                    str(data.get("status") or "").strip(),
+                    str(data.get("error") or "").strip(),
+                )
+        return text, "", "SUCCESS", ""
+
+    async def _exec_cli_command(self, cmd: list[str]) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=self.workdir or None,
         )
-
         try:
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(),
@@ -378,14 +535,101 @@ class AntigravityBackend(AgentBackend):
             raise
         except asyncio.TimeoutError:
             await self._terminate_process(proc)
-            return f"⏱️ Antigravity 任务执行超过 {self.timeout_seconds} 秒，已自动终止。"
+            return -1, "", f"TIMEOUT:{self.timeout_seconds}"
+        return (
+            proc.returncode or 0,
+            stdout.decode("utf-8", errors="replace").strip(),
+            stderr.decode("utf-8", errors="replace").strip(),
+        )
 
-        out_text = stdout.decode("utf-8", errors="replace").strip()
-        err_text = stderr.decode("utf-8", errors="replace").strip()
-        if proc.returncode != 0:
-            detail = err_text or out_text or f"exit code {proc.returncode}"
-            return f"❌ Antigravity 执行失败：\n{detail[:1000]}"
-        return out_text or "（Antigravity 已执行完成，但未返回文本输出）"
+    async def _run_via_cli(
+        self,
+        session_id: str,
+        binary: str,
+        raw_prompt: str,
+        full_prompt: str,
+        attachments: list[MediaAttachment],
+        model_override: str | None = None,
+    ) -> BackendReply:
+        existing_conv = self._cli_conversations.get(session_id)
+        turn_prompt = (
+            self._build_cli_followup_prompt(raw_prompt, attachments)
+            if existing_conv
+            else full_prompt
+        )
+        cli_model = self._resolve_cli_model(model_override)
+
+        def _build_cmd(model_slug: str | None) -> list[str]:
+            cmd = [
+                binary,
+                "-p",
+                turn_prompt,
+                "--output-format",
+                "json",
+                "--dangerously-skip-permissions",
+            ]
+            if existing_conv:
+                cmd.extend(["--conversation", existing_conv])
+            if model_slug:
+                cmd.extend(["--model", model_slug])
+            return cmd
+
+        rc, out_text, err_text = await self._exec_cli_command(_build_cmd(cli_model))
+        if rc == -1 and err_text.startswith("TIMEOUT:"):
+            return BackendReply(
+                text=f"⏱️ Antigravity 任务执行超过 {self.timeout_seconds} 秒，已自动终止。",
+                model_label=format_antigravity_model_label(cli_model or ""),
+                raw_model=cli_model or "",
+            )
+
+        response, conv_id, status, json_err = self._parse_cli_json_output(out_text)
+        err_combined = json_err or err_text
+
+        # If a pinned model isn't recognized by this CLI account, retry once with CLI default
+        if (rc != 0 or (status and status != "SUCCESS")) and cli_model and "model" in err_combined.lower():
+            logger.warning(
+                "agy CLI rejected model %r (%s); retrying with CLI default model",
+                cli_model,
+                err_combined[:300],
+            )
+            cli_model = None
+            rc, out_text, err_text = await self._exec_cli_command(_build_cmd(None))
+            if rc == -1 and err_text.startswith("TIMEOUT:"):
+                return BackendReply(
+                    text=f"⏱️ Antigravity 任务执行超过 {self.timeout_seconds} 秒，已自动终止。",
+                    model_label="Antigravity",
+                )
+            response, conv_id, status, json_err = self._parse_cli_json_output(out_text)
+            err_combined = json_err or err_text
+
+        if conv_id:
+            self._cli_conversations[session_id] = conv_id
+
+        if rc != 0 or (status and status != "SUCCESS"):
+            detail = err_combined or out_text or f"exit code {rc}"
+            if "auth" in detail.lower() or "login" in detail.lower():
+                return BackendReply(
+                    text=(
+                        "🔐 Antigravity CLI 尚未登录或授权已过期。\n"
+                        "请在服务器/Colab 终端执行 `agy login --no-browser` 完成 Google 账号登录后重试。"
+                    ),
+                    model_label="Antigravity",
+                )
+            return BackendReply(
+                text=f"❌ Antigravity 执行失败：\n{detail[:1000]}",
+                model_label=format_antigravity_model_label(cli_model or ""),
+                raw_model=cli_model or "",
+            )
+
+        actual_model = ""
+        if conv_id:
+            _, actual_model = self._read_last_assistant_reply(conv_id)
+        effective_model = actual_model or cli_model or ""
+        return BackendReply(
+            text=response or "（Antigravity 已执行完成，但未返回文本输出）",
+            model_label=format_antigravity_model_label(effective_model),
+            raw_model=effective_model,
+        )
 
     @staticmethod
     async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
