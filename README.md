@@ -66,6 +66,24 @@ wechat-bridge
 * 点击 **扫码连接微信**，用手机微信扫码授权即可在私聊中使用。
 * 也可以直接在右侧 **微信私聊沙盒** 中测试多轮对话、`/new` 和 `/stop`。
 
+### 4. Windows 开机自启（无黑窗后台常驻）
+
+如果你在本机 Windows 日常使用，可一键注册登录自启（通过 `HKCU\...\Run` 调用 `pythonw.exe` 守护进程，**不弹窗、崩溃自动拉起、重启 Antigravity 桌面端不断线**）：
+
+```powershell
+# 注册开机自启并立即在后台启动
+.\deploy\windows_autostart.ps1 -Action install
+
+# 日常管理：查看状态 / 看日志 / 重启 / 停止 / 卸载自启
+.\deploy\windows_autostart.ps1 -Action status
+.\deploy\windows_autostart.ps1 -Action logs
+.\deploy\windows_autostart.ps1 -Action restart
+.\deploy\windows_autostart.ps1 -Action stop
+.\deploy\windows_autostart.ps1 -Action uninstall
+```
+
+> 独立后台运行时使用 `agy.exe` CLI（自动继承 Windows 系统代理与已登录的 Google 授权），所有日志轮转写入项目内 `data/logs/bridge.log`。
+
 ---
 
 ## Google Colab 云端一键部署

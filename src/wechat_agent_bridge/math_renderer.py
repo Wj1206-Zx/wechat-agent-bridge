@@ -12,6 +12,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -452,6 +454,11 @@ async def render_markdown_math_to_png(
     html_file.write_text(build_render_html(markdown_text, footer_text=footer_text), encoding="utf-8")
 
     try:
+        sub_kwargs: dict[str, object] = {}
+        if sys.platform == "win32":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if flags:
+                sub_kwargs["creationflags"] = flags
         proc = await asyncio.create_subprocess_exec(
             browser,
             "--headless=new",
@@ -466,6 +473,7 @@ async def render_markdown_math_to_png(
             html_file.as_uri(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **sub_kwargs,
         )
         _, stderr = await asyncio.wait_for(proc.communicate(), timeout=25.0)
         if proc.returncode != 0 or not out_png.is_file():

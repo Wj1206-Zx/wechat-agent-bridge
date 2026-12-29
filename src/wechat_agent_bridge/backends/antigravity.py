@@ -8,6 +8,9 @@ import logging
 import os
 import re
 import shutil
+import subprocess
+import sys
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -200,6 +203,7 @@ class AntigravityBackend(AgentBackend):
             return found
         if self.cli_path == "agy":
             for candidate in (
+                Path("D:/tools/agy/agy.exe"),
                 Path.home() / ".local" / "bin" / "agy",
                 Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
             ):
@@ -635,6 +639,41 @@ class AntigravityBackend(AgentBackend):
                 )
         return text, "", "SUCCESS", ""
 
+    @staticmethod
+    def _build_cli_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+        """Build subprocess env for `agy`, inheriting live OS system proxy when unset."""
+        env = dict(os.environ if base_env is None else base_env)
+        has_http = bool(env.get("HTTP_PROXY") or env.get("http_proxy"))
+        has_https = bool(env.get("HTTPS_PROXY") or env.get("https_proxy"))
+        if not (has_http and has_https):
+            try:
+                sys_proxies = urllib.request.getproxies()
+            except Exception:
+                sys_proxies = {}
+            http_proxy = sys_proxies.get("http") or ""
+            https_proxy = sys_proxies.get("https") or http_proxy
+            injected = False
+            if http_proxy and not has_http:
+                env["HTTP_PROXY"] = http_proxy
+                env["http_proxy"] = http_proxy
+                injected = True
+            if https_proxy and not has_https:
+                env["HTTPS_PROXY"] = https_proxy
+                env["https_proxy"] = https_proxy
+                injected = True
+            if injected and not (env.get("NO_PROXY") or env.get("no_proxy")):
+                env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+                env["no_proxy"] = "localhost,127.0.0.1,::1"
+        return env
+
+    @staticmethod
+    def _subprocess_kwargs() -> dict[str, Any]:
+        if sys.platform == "win32":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if flags:
+                return {"creationflags": flags}
+        return {}
+
     async def _exec_cli_command(
         self,
         cmd: list[str],
@@ -645,6 +684,8 @@ class AntigravityBackend(AgentBackend):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=self.workdir or None,
+            env=self._build_cli_env(),
+            **self._subprocess_kwargs(),
         )
         if on_progress is None or getattr(proc, "stdout", None) is None:
             try:
@@ -806,10 +847,11 @@ class AntigravityBackend(AgentBackend):
         if rc != 0 or (status and status != "SUCCESS"):
             detail = err_combined or out_text or f"exit code {rc}"
             if "auth" in detail.lower() or "login" in detail.lower():
+                login_cmd = "agy login" if sys.platform == "win32" else "agy login --no-browser"
                 return BackendReply(
                     text=(
                         "🔐 Antigravity CLI 尚未登录或授权已过期。\n"
-                        "请在服务器/Colab 终端执行 `agy login --no-browser` 完成 Google 账号登录后重试。"
+                        f"请在本机终端执行 `{login_cmd}` 完成 Google 账号登录后重试。"
                     ),
                     model_label="Antigravity",
                 )

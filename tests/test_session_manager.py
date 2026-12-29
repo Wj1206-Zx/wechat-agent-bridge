@@ -261,6 +261,28 @@ async def test_antigravity_model_alias_resolution_and_error_matching() -> None:
     assert "he low" in replies[-1]
 
 
+def test_antigravity_cli_env_inherits_system_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.request
+
+    from wechat_agent_bridge.backends.antigravity import AntigravityBackend
+
+    monkeypatch.setattr(
+        urllib.request,
+        "getproxies",
+        lambda: {"http": "http://127.0.0.1:7897", "https": "http://127.0.0.1:7897"},
+    )
+    env = AntigravityBackend._build_cli_env({"PATH": "C:\\Windows"})
+    assert env["HTTP_PROXY"] == "http://127.0.0.1:7897"
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:7897"
+    assert "127.0.0.1" in env["NO_PROXY"]
+
+    explicit = AntigravityBackend._build_cli_env(
+        {"HTTP_PROXY": "http://10.0.0.1:8080", "HTTPS_PROXY": "http://10.0.0.1:8080"}
+    )
+    assert explicit["HTTP_PROXY"] == "http://10.0.0.1:8080"
+    assert explicit["HTTPS_PROXY"] == "http://10.0.0.1:8080"
+
+
 @pytest.mark.asyncio
 async def test_antigravity_cli_mode_model_json_and_conversation_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
     import json
